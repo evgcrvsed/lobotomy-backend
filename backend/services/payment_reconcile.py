@@ -56,6 +56,9 @@ REQUEST_DELAY_SECONDS = 0.5
 # воркера каждый проверится лишний раз, это дёшево; зато без новой колонки
 _checked_at: dict[str, datetime] = {}
 _finished: set[str] = set()
+# Последний статус платежа в банке — чтобы писать в лог только перемены,
+# а не одно и то же каждые две минуты
+_last_status: dict[str, str] = {}
 
 
 async def apply_confirmed(
@@ -134,16 +137,25 @@ async def apply_confirmed(
     return True
 
 
-async def _fetch_state(payment_id: str) -> dict | None:
+async def _fetch_state(payment_id: str, number: str) -> dict | None:
     """GetState без исключений: сверка — подстраховка, ломать из-за неё ничего нельзя."""
     _checked_at[payment_id] = datetime.now(timezone.utc)
     try:
         state = await get_state(payment_id)
     except TinkoffError as e:
-        print(f"[reconcile] не удалось спросить банк о платеже {payment_id}: {e}")
+        print(f"[reconcile] заказ {number}, платёж {payment_id}: не удалось спросить банк — {e}")
         return None
 
     status = state.get("Status")
+    # Первая проверка и каждая смена статуса — в лог с номером заказа: по одному
+    # «проверено N» не понять, какие заказы смотрели и что банк о них сказал
+    previous = _last_status.get(payment_id)
+    if status != previous:
+        change = status if previous is None else f"{previous} → {status}"
+        final = " — платёж закрыт, больше не проверяю" if status in FINAL_BANK_STATUSES else ""
+        print(f"[reconcile] заказ {number}, платёж {payment_id}: {change}{final}")
+        _last_status[payment_id] = status
+
     if status in FINAL_BANK_STATUSES:
         _finished.add(payment_id)
     elif status == "AUTHORIZED":
@@ -190,7 +202,7 @@ async def check_existing_payments(db: AsyncSession, order: Order) -> str | None:
     live_url = None
     # Смотрим все, а не до первой живой: оплатить могли и по старой ссылке
     for attempt in list(result.scalars()):
-        state = await _fetch_state(attempt.payment_id)
+        state = await _fetch_state(attempt.payment_id, order.number)
         if state is None:
             continue
         status = state.get("Status")
@@ -247,6 +259,7 @@ async def reconcile_due() -> dict:
         for payment_id in list(_checked_at):
             if payment_id not in alive:
                 del _checked_at[payment_id]
+                _last_status.pop(payment_id, None)
         _finished.intersection_update(alive)
 
         due = [row for row in rows if _is_due(row.payment_id, row.created_at, now)][:BATCH_LIMIT]
@@ -254,7 +267,7 @@ async def reconcile_due() -> dict:
             if i:
                 await asyncio.sleep(REQUEST_DELAY_SECONDS)
             checked += 1
-            state = await _fetch_state(payment_id)
+            state = await _fetch_state(payment_id, number)
             if state is None or state.get("Status") != "CONFIRMED":
                 continue
             order = await OrderService(db).get_by_number(number)
@@ -278,7 +291,8 @@ async def poll_forever() -> None:
         try:
             stats = await reconcile_due()
             # Проход раз в пару минут — пустые в лог не пишем, иначе он утонет.
-            # Что сверка жива, видно по строкам «проверено» при каждой новой оплате
+            # Что сверка жива, видно по строкам «проверено» при каждой новой оплате;
+            # какие заказы и с каким статусом — по строкам из _fetch_state
             if stats.get("skipped"):
                 print(f"[reconcile] проход пропущен: {stats['skipped']}")
             elif stats.get("checked"):
