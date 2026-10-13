@@ -95,6 +95,33 @@ services:
       backend:
         condition: service_started
 
+  # Сверка оплат с Т-Банком: раз в пару минут спрашивает банк о свежих
+  # неоплаченных платежах и засчитывает те, по которым не пришло уведомление.
+  # Появился после 13.10.2026: оплата через SberPay прошла, а вебхука не было вовсе.
+  payments-worker:
+    container_name: lobotomy-payments-worker
+    build: .
+    image: lobotomy-backend
+    # Тот же образ, другая точка входа — как у cdek-worker
+    command: ["python", "-m", "backend.workers.payments"]
+    # unless-stopped — см. разбор у cdek-worker
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/lobotomy
+      # Ключи терминала — для подписи GetState. Пустой ключ — воркер простаивает
+      TINKOFF_TERMINAL_KEY: ${TINKOFF_TERMINAL_KEY:-}
+      TINKOFF_PASSWORD: ${TINKOFF_PASSWORD:-}
+      # Засчитав оплату, воркер шлёт покупателю то же письмо, что и вебхук
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM_ORDERS: ${EMAIL_FROM_ORDERS:-orders@lobo1omy.store}
+      SITE_URL: ${SITE_URL:-https://lobo1omy.store}
+    depends_on:
+      db:
+        condition: service_healthy
+      # Схему создаёт backend; воркер дополнительно ждёт колонку сам — wait_for_schema()
+      backend:
+        condition: service_started
+
   # Выгрузка заказов в Google-таблицу: лист на товар, строка на заказ.
   # Кнопка в админке кладёт задачу в таблицу export_jobs, этот процесс её забирает.
   # Отдельно от backend по двум причинам: gspread синхронный (в event loop API он

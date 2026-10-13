@@ -56,6 +56,10 @@ class Settings(BaseSettings):
     # vat0, vat10, vat20, vat110, vat120 — если появится деятельность вне патента
     tinkoff_receipt_vat: str = "none"
     site_url: str = "https://lobo1omy.store"
+    # Сверка оплат с банком (GetState) — подстраховка, когда вебхук не пришёл.
+    # Окно — сутки: дольше ссылка на оплату у Т-Банка по умолчанию не живёт
+    payment_reconcile_interval_seconds: int = 120
+    payment_reconcile_window_hours: int = 24
 
     # СДЭК — автообновление статуса по трек-номеру.
     # Пустой client_id — интеграция выключена, заказы просто не опрашиваются.

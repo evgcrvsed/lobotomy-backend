@@ -2,7 +2,7 @@
 
 Нужен для разбора спорных оплат («деньги списались, а заказ не оплачен»).
 Ничего не решает по бизнес-логике — только фиксирует факты, поэтому его ошибки
-не должны валить оплату: см. safe_* в роутере.
+не должны валить оплату: пишем через log_safely.
 """
 
 from datetime import datetime, timezone
@@ -17,12 +17,29 @@ from backend.models import Order, PaymentAttempt, PaymentNotification
 MAX_NOTIFICATIONS_SHOWN = 50
 
 
+async def log_safely(db: AsyncSession, coro) -> None:
+    """Журнал оплаты не должен мешать самой оплате: упал — пишем в лог и живём дальше.
+
+    Откат обязателен: после ошибки сессия непригодна, и следующий запрос
+    (например, пометить заказ оплаченным) упал бы уже на ровном месте.
+    """
+    try:
+        await coro
+    except Exception as e:  # noqa: BLE001 — журнал не должен ронять оплату ничем
+        await db.rollback()
+        print(f"[payments] не удалось записать в журнал оплаты: {e}")
+
+
 class PaymentLogService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
     async def record_attempt(
-        self, order: Order, payment_id: str | None, error: str | None = None
+        self,
+        order: Order,
+        payment_id: str | None,
+        error: str | None = None,
+        payment_url: str | None = None,
     ) -> PaymentAttempt:
         """Записывает вызов Init. error задан — банк отклонил, PaymentId не выдан."""
         attempt = PaymentAttempt(
@@ -31,6 +48,7 @@ class PaymentLogService:
             amount=order.total,
             status="failed" if error else "new",
             error=error,
+            payment_url=payment_url[:500] if payment_url else None,
         )
         self.db.add(attempt)
         await self.db.commit()

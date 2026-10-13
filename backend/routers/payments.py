@@ -24,7 +24,8 @@ from backend.services.cdek_service import CdekError
 from backend.services.cdek_sync import sync_order
 from backend.services.email_service import EmailNotConfiguredError, EmailSendError
 from backend.services.order_service import OrderError, OrderService
-from backend.services.payment_log_service import PaymentLogService
+from backend.services.payment_log_service import PaymentLogService, log_safely
+from backend.services.payment_reconcile import UNPAID_STATUSES, apply_confirmed, check_existing_payments
 from backend.services.stats_service import StatsError, StatsService, resolve_period
 from backend.services.tinkoff_service import TinkoffError, init_payment, verify_notification
 
@@ -34,19 +35,6 @@ DbDep = Annotated[AsyncSession, Depends(get_db)]
 admin_only = [Depends(get_current_admin)]
 
 
-async def _log_safely(db: AsyncSession, coro) -> None:
-    """Журнал оплаты не должен мешать самой оплате: упал — пишем в лог и живём дальше.
-
-    Откат обязателен: после ошибки сессия непригодна, и следующий запрос
-    (например, пометить заказ оплаченным) упал бы уже на ровном месте.
-    """
-    try:
-        await coro
-    except Exception as e:  # noqa: BLE001 — журнал не должен ронять оплату ничем
-        await db.rollback()
-        print(f"[payments] не удалось записать в журнал оплаты: {e}")
-
-
 async def _start_payment(db: AsyncSession, order: Order) -> dict:
     """Создаёт платёж в Т-Банке и записывает попытку в журнал."""
     log = PaymentLogService(db)
@@ -54,13 +42,15 @@ async def _start_payment(db: AsyncSession, order: Order) -> dict:
         payment = await init_payment(order=order, description=f"Заказ {order.number}")
     except TinkoffError as e:
         # отказ банка тоже в журнал: иначе о неудавшейся оплате не останется следа
-        await _log_safely(db, log.record_attempt(order, payment_id=None, error=str(e)))
+        await log_safely(db, log.record_attempt(order, payment_id=None, error=e.for_log))
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
     # в заказе — последняя попытка (ей платить), полная история в payment_attempts
     order.tinkoff_payment_id = str(payment.get("PaymentId"))
     await db.commit()
-    await _log_safely(db, log.record_attempt(order, payment_id=order.tinkoff_payment_id))
+    await log_safely(db, log.record_attempt(
+        order, payment_id=order.tinkoff_payment_id, payment_url=payment.get("PaymentURL"),
+    ))
     return payment
 
 
@@ -87,6 +77,15 @@ async def resume_payment(number: str, db: DbDep):
     order = await service.get_by_number(number)
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
+
+    # Сначала спрашиваем банк о платежах, заведённых раньше. Уведомление об оплате
+    # может не прийти вовсе (13.10.2026, SberPay) — тогда заказ выглядит неоплаченным,
+    # а новый Init банк отклоняет: «Неверный статус транзакции», заказ у него оплачен.
+    # Отменённый тоже проверяем: деньги могли прийти уже после отмены по таймеру.
+    live_url = None
+    if order.status in UNPAID_STATUSES:
+        live_url = await check_existing_payments(db, order)
+
     if order.status == "cancelled":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -94,6 +93,10 @@ async def resume_payment(number: str, db: DbDep):
         )
     if order.status != "pending":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Заказ уже оплачен")
+
+    # Платёж в банке ещё жив — продолжаем его, а не заводим новый
+    if live_url:
+        return {"number": order.number, "payment_url": live_url}
 
     payment = await _start_payment(db, order)
     return {"number": order.number, "payment_url": payment["PaymentURL"]}
@@ -112,7 +115,7 @@ async def tinkoff_webhook(request: Request, db: DbDep):
     if not isinstance(payload, dict):
         # разобрать нечего, но сам факт обращения фиксируем: пригодится,
         # если кто-то будет ломиться на вебхук с мусором
-        await _log_safely(db, log.record_notification(
+        await log_safely(db, log.record_notification(
             {}, signature_ok=False, order=None, accepted=False,
             note="Тело уведомления не разобрать", ip=ip,
         ))
@@ -122,7 +125,7 @@ async def tinkoff_webhook(request: Request, db: DbDep):
     order = await service.get_by_number(number) if number else None
 
     if not verify_notification(payload):
-        await _log_safely(db, log.record_notification(
+        await log_safely(db, log.record_notification(
             payload, signature_ok=False, order=order, accepted=False,
             note="Подпись не сошлась", ip=ip,
         ))
@@ -130,59 +133,11 @@ async def tinkoff_webhook(request: Request, db: DbDep):
 
     # CONFIRMED — оплата прошла (одностадийная схема)
     if payload.get("Status") == "CONFIRMED":
-        amount = payload.get("Amount")
-        payment_id = str(payload["PaymentId"]) if payload.get("PaymentId") else None
-        # до mark_paid: он идемпотентен и на уже оплаченном заказе вернёт True,
-        # не сверяя сумму, — без этой отметки повтор не отличить от первой оплаты
-        was_paid = order is not None and order.status in ("paid", "shipped")
-
-        ok = await service.mark_paid(
-            number=number,
-            payment_id=payment_id,
-            amount_kopecks=int(amount) if amount is not None else None,
-        )
-
-        notes = []
-        if not ok:
-            # заказ не найден или сумма разошлась — теперь причина остаётся в БД,
-            # а не только в логах контейнера, которые живут до пересоздания
-            notes.append(
-                "Заказ не найден"
-                if order is None
-                else f"Сумма не совпала: пришло {amount} коп., в заказе {order.total * 100} коп."
-            )
-            print(f"[webhook] не удалось подтвердить заказ {number}: {notes[0]}")
-        elif was_paid:
-            notes.append("Повторное уведомление — заказ уже был оплачен")
-        # сверяем сумму всегда, даже когда заказ приняли: у оплаченного заказа
-        # mark_paid её не смотрит, и расхождение осталось бы незамеченным
-        if order is not None and amount is not None and str(amount).isdigit():
-            if int(amount) != order.total * 100:
-                notes.append(
-                    f"Сумма уведомления {int(amount) / 100:.2f} ₽ не сходится "
-                    f"с текущей суммой заказа {order.total} ₽"
-                )
-        note = "; ".join(notes) or None
-        await _log_safely(db, log.record_notification(
-            payload, signature_ok=True, order=order, accepted=ok, note=note, ip=ip,
-        ))
-        if ok:
-            await _log_safely(db, log.confirm_attempt(payment_id))
-            # Письмо с номером заказа. Пробуем и на повторных уведомлениях:
-            # дубля не будет из-за отметки confirmation_sent_at, зато если
-            # в первый раз почта лежала — повтор станет второй попыткой.
-            # Ошибка почты не должна валить обработку: иначе Т-Банк
-            # не увидит "OK" и будет слать уведомление снова.
-            try:
-                order = await service.get_by_number(number)
-                if order is not None and await service.send_confirmation(order):
-                    print(f"[webhook] письмо о заказе {number} отправлено на {order.email}")
-            except (EmailNotConfiguredError, EmailSendError) as e:
-                print(f"[webhook] заказ {number} оплачен, но письмо не ушло: {e}")
+        await apply_confirmed(db, payload, order, ip=ip)
     else:
         # REJECTED, REFUNDED и прочее оплатой не считаем, но записываем:
         # в споре важно видеть, что банк платёж отклонил, а не «ничего не приходило»
-        await _log_safely(db, log.record_notification(
+        await log_safely(db, log.record_notification(
             payload, signature_ok=True, order=order, accepted=False,
             note=f"Статус {payload.get('Status')} — не оплата", ip=ip,
         ))
@@ -264,7 +219,7 @@ async def mark_order_paid(number: str, data: OrderManualPayment, db: DbDep):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
 
     # без записи в журнале заказ выглядел бы оплаченным без единого уведомления банка
-    await _log_safely(db, PaymentLogService(db).record_manual(order, data.note))
+    await log_safely(db, PaymentLogService(db).record_manual(order, data.note))
     return order
 
 

@@ -27,6 +27,10 @@ class PaymentAttempt(Base):
     # failed — банк отклонил Init; manual — админ отметил оплату мимо банка
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="new")
     error: Mapped[str | None] = mapped_column(Text)  # текст отказа Т-Банка
+    # Ссылка на форму оплаты. Пока платёж в банке жив, повторное «оплатить»
+    # отдаёт её же, а не заводит новый платёж: иначе в личном кабинете Т-Банка
+    # копилась пачка платежей на один заказ и было не разобрать, какой оплачен
+    payment_url: Mapped[str | None] = mapped_column(String(500))
     # комментарий админа к оплате вне банка («перевод на карту 07.08»)
     note: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

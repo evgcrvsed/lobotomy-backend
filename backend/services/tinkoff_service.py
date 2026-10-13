@@ -7,7 +7,25 @@ from backend.models import Order
 
 
 class TinkoffError(Exception):
-    pass
+    """str(e) — короткий текст для покупателя; for_log — с деталями банка для журнала."""
+
+    def __init__(self, message: str, *, code=None, details=None):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+    @property
+    def for_log(self) -> str:
+        # Одного Message мало: 13.10.2026 в журнале осталось «Неверный статус
+        # транзакции», и выглядело, будто отклонили саму оплату. А в Details было
+        # «Заказ с таким order_id уже существует» — банк не дал завести второй
+        # платёж на уже оплаченный заказ
+        text = str(self)
+        if self.details and self.details != text:
+            text = f"{text} {self.details}"
+        if self.code is not None:
+            text = f"{text} (код {self.code})"
+        return text
 
 
 def _stringify(value) -> str:
@@ -107,5 +125,31 @@ async def init_payment(*, order: Order, description: str) -> dict:
         # ErrorCode и Details — самое полезное для разбора в логах (например,
         # 309 "expected.receipt" — сразу видно, что дело в чеке, а не гадать)
         print(f"[tinkoff] Init отклонён: код {data.get('ErrorCode')}, {message}, детали: {data.get('Details')}")
-        raise TinkoffError(message)
+        raise TinkoffError(message, code=data.get("ErrorCode"), details=data.get("Details"))
+    return data
+
+
+async def get_state(payment_id: str) -> dict:
+    """Текущий статус платежа (метод GetState) — спрашиваем банк сами.
+
+    Нужен на случай, когда уведомление не пришло: 13.10.2026 покупатель оплатил
+    через SberPay, в банке платёж был CONFIRMED, а вебхука не было ни одного.
+    """
+    if not settings.tinkoff_terminal_key:
+        raise TinkoffError("Оплата не настроена (нет TINKOFF_TERMINAL_KEY)")
+
+    payload = {"TerminalKey": settings.tinkoff_terminal_key, "PaymentId": payment_id}
+    payload["Token"] = make_token(payload)
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            resp = await client.post(f"{settings.tinkoff_api_url}/GetState", json=payload)
+    except httpx.HTTPError as e:
+        raise TinkoffError(f"Т-Банк не ответил: {e}")
+
+    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    if not data.get("Success"):
+        raise TinkoffError(
+            f"GetState отклонён: код {data.get('ErrorCode')}, {data.get('Message')}, {data.get('Details')}"
+        )
     return data
