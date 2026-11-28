@@ -98,11 +98,12 @@ class PaymentLogService:
         ))
         await self.db.commit()
 
-    async def confirm_attempt(self, payment_id: str | None) -> None:
+    async def confirm_attempt(self, payment_id: str | None, status: str = "confirmed") -> None:
         """Отмечает попытку, по которой пришло CONFIRMED.
 
         Платёж мог быть создан ещё до появления журнала или по ссылке, которой у нас
         нет, — тогда отмечать нечего, факт оплаты всё равно виден в уведомлениях.
+        status="mismatch" — банк списал, но мы не засчитали (сумма не сошлась).
         """
         if not payment_id:
             return
@@ -112,7 +113,7 @@ class PaymentLogService:
         attempt = result.scalars().first()
         if attempt is None:
             return
-        attempt.status = "confirmed"
+        attempt.status = status
         attempt.confirmed_at = datetime.now(timezone.utc)
         await self.db.commit()
 

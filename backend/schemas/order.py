@@ -54,6 +54,9 @@ class OrderResponse(BaseModel):
     # показываем рядом с нашим статусом, она точнее
     cdek_status_name: str | None = None
     cdek_status_at: datetime | None = None
+    # Деньги заблокированы, ждём подтверждения списания магазином (Долями).
+    # Статус при этом pending — фронт показывает «Оплата на подтверждении»
+    awaiting_confirmation: bool = False
     created_at: datetime
     items: list[OrderItemResponse]
 

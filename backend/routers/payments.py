@@ -25,7 +25,14 @@ from backend.services.cdek_sync import sync_order
 from backend.services.email_service import EmailNotConfiguredError, EmailSendError
 from backend.services.order_service import OrderError, OrderService
 from backend.services.payment_log_service import PaymentLogService, log_safely
-from backend.services.payment_reconcile import UNPAID_STATUSES, apply_confirmed, check_existing_payments
+from backend.services.payment_reconcile import (
+    AUTHORIZED_HINT,
+    UNPAID_STATUSES,
+    apply_bank_status,
+    apply_confirmed,
+    awaiting_confirmation,
+    check_existing_payments,
+)
 from backend.services.stats_service import StatsError, StatsService, resolve_period
 from backend.services.tinkoff_service import TinkoffError, init_payment, verify_notification
 
@@ -93,6 +100,12 @@ async def resume_payment(number: str, db: DbDep):
         )
     if order.status != "pending":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Заказ уже оплачен")
+    # Деньги уже заблокированы (Долями) — вторая оплата заблокировала бы их ещё раз
+    if await awaiting_confirmation(db, order):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Оплата прошла и ждёт подтверждения магазином — платить ещё раз не нужно",
+        )
 
     # Платёж в банке ещё жив — продолжаем его, а не заводим новый
     if live_url:
@@ -137,10 +150,16 @@ async def tinkoff_webhook(request: Request, db: DbDep):
     else:
         # REJECTED, REFUNDED и прочее оплатой не считаем, но записываем:
         # в споре важно видеть, что банк платёж отклонил, а не «ничего не приходило»
+        bank_status = payload.get("Status")
+        note = f"Статус {bank_status} — не оплата"
+        if bank_status == "AUTHORIZED":
+            note = f"Статус AUTHORIZED — {AUTHORIZED_HINT}"
         await log_safely(db, log.record_notification(
-            payload, signature_ok=True, order=order, accepted=False,
-            note=f"Статус {payload.get('Status')} — не оплата", ip=ip,
+            payload, signature_ok=True, order=order, accepted=False, note=note, ip=ip,
         ))
+        # AUTHORIZED держит заказ от отмены по таймеру, пока магазин не подтвердит списание
+        payment_id = payload.get("PaymentId")
+        await apply_bank_status(db, str(payment_id) if payment_id else None, bank_status)
     # Т-Банк ждёт именно тело "OK", иначе будет повторять уведомление
     return PlainTextResponse("OK")
 

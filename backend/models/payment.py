@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Select, String, Text, func, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -24,7 +24,13 @@ class PaymentAttempt(Base):
     payment_id: Mapped[str | None] = mapped_column(String(50), index=True)
     amount: Mapped[int] = mapped_column(nullable=False)  # рубли, сумма заказа на момент попытки
     # new — ссылка выдана, ждём оплату; confirmed — по этому платежу пришло CONFIRMED;
-    # failed — банк отклонил Init; manual — админ отметил оплату мимо банка
+    # failed — банк отклонил Init; manual — админ отметил оплату мимо банка;
+    # authorized — деньги заблокированы, банк ждёт подтверждения списания магазином
+    # (Долями), заказ при этом не отменяется по таймеру; released — холд так и не
+    # подтвердили (истёк или отклонён), заказ снова отменяется по таймеру;
+    # closed — банк закрыл платёж, не дойдя до холда (отклонён, истёк срок ссылки);
+    # mismatch — банк списал деньги, но сумма не сошлась с заказом и мы его не
+    # засчитали: разбирается админ (в журнале уведомлений — сколько пришло)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="new")
     error: Mapped[str | None] = mapped_column(Text)  # текст отказа Т-Банка
     # Ссылка на форму оплаты. Пока платёж в банке жив, повторное «оплатить»
@@ -37,6 +43,27 @@ class PaymentAttempt(Base):
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     order: Mapped["Order"] = relationship(back_populates="payment_attempts")
+
+
+# Сколько попытка authorized держит заказ «на подтверждении»: холд у банка живёт
+# 3 дня с дня оплаты, а оплатить могли не сразу после выдачи ссылки (она живёт сутки).
+# Дальше холд точно снят — даже если банк об этом промолчал, заказ не должен
+# висеть «на подтверждении» вечно: таймер снова может его отменить, а админ —
+# отметить оплату вручную
+AUTHORIZED_WINDOW = timedelta(days=5)
+
+
+def holding_attempt(order_id) -> Select:
+    """Подзапрос «у заказа есть оплата, которую банк заблокировал и ждёт подтверждения».
+
+    Одно определение на всех: флаг для фронта (Order.awaiting_confirmation),
+    таймер отмены и запреты в API должны видеть одно и то же.
+    """
+    return select(PaymentAttempt.id).where(
+        PaymentAttempt.order_id == order_id,
+        PaymentAttempt.status == "authorized",
+        PaymentAttempt.created_at > func.now() - AUTHORIZED_WINDOW,
+    )
 
 
 class PaymentNotification(Base):

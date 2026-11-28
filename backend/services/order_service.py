@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from backend.config import settings
-from backend.models import DeliveryMethod, Order, OrderItem, Product, User
+from backend.models import DeliveryMethod, Order, OrderItem, Product, User, holding_attempt
 from backend.schemas.order import OrderCreate
 from backend.services.order_email import send_order_confirmation, send_tracking_notice
 
@@ -21,6 +21,12 @@ ACTIVE_STATUSES = ("pending", "paid", "shipped", "ready")
 SEARCH_LIMIT = 100
 # Короткий огрызок цифр («7») совпал бы с половиной телефонов — не ищем по нему
 MIN_PHONE_DIGITS = 3
+# Банк держит деньги на сумму заказа и подтвердит списание на неё же. Поменяй
+# состав сейчас — CONFIRMED придёт с прежней суммой и не сойдётся с заказом
+HOLD_LOCKS_ITEMS = (
+    "Оплата ждёт подтверждения в Т-Банке — состав заказа менять нельзя, "
+    "пока списание не подтверждено"
+)
 
 
 class OrderService:
@@ -116,11 +122,17 @@ class OrderService:
         return order
 
     async def _expire_stale_pending(self) -> None:
-        """Брошенные (неоплаченные) заказы старше TTL помечаем отменёнными."""
+        """Брошенные (неоплаченные) заказы старше TTL помечаем отменёнными.
+
+        Кроме тех, где банк уже заблокировал деньги и ждёт, пока магазин подтвердит
+        списание (так проходят Долями, подтверждают их руками — бывает, что через
+        несколько дней). Попытка оплаты у них authorized — см. apply_bank_status.
+        """
         cutoff = datetime.now(timezone.utc) - timedelta(minutes=settings.pending_order_ttl_minutes)
+        awaiting_confirmation = holding_attempt(Order.id).correlate(Order).exists()
         await self.db.execute(
             update(Order)
-            .where(Order.status == "pending", Order.created_at < cutoff)
+            .where(Order.status == "pending", Order.created_at < cutoff, ~awaiting_confirmation)
             .values(status="cancelled")
         )
         await self.db.commit()
@@ -242,6 +254,10 @@ class OrderService:
             return None
         if order.status not in ("pending", "cancelled"):
             raise OrderError("Заказ уже оплачен")
+        # Отметка не спишет заблокированные деньги: холд снимется, а заказ
+        # остался бы «оплаченным» без денег. Подтверждать надо в кабинете банка
+        if order.awaiting_confirmation:
+            raise OrderError("Оплата ждёт подтверждения в личном кабинете Т-Банка — подтвердите списание там")
 
         order.status = "paid"
         order.paid_at = datetime.now(timezone.utc)
@@ -321,12 +337,15 @@ class OrderService:
         order.postal_code = data.postal_code
         order.pickup_point = data.pickup_point
 
+        new_items = getattr(data, "new_items", None) or []
+        if new_items and order.awaiting_confirmation:
+            raise OrderError(HOLD_LOCKS_ITEMS)
+
         sizes = {i.id: i.size for i in data.items}
         for item in order.items:
             if item.id in sizes:
                 item.size = sizes[item.id]
 
-        new_items = getattr(data, "new_items", None) or []
         if new_items:
             result = await self.db.execute(
                 select(Product).where(Product.id.in_({i.product_id for i in new_items}))
@@ -365,6 +384,9 @@ class OrderService:
         order = await self.get_by_number(number)
         if order is None:
             return None
+
+        if order.awaiting_confirmation:
+            raise OrderError(HOLD_LOCKS_ITEMS)
 
         item = next((i for i in order.items if i.id == item_id), None)
         if item is None:

@@ -19,12 +19,13 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.config import settings
 from backend.database import AsyncSessionLocal
-from backend.models import Order, PaymentAttempt
+from backend.models import Order, PaymentAttempt, holding_attempt
+from backend.models.payment import AUTHORIZED_WINDOW
 from backend.services.email_service import EmailNotConfiguredError, EmailSendError
 from backend.services.order_service import OrderService
 from backend.services.payment_log_service import PaymentLogService, log_safely
@@ -41,6 +42,14 @@ FINAL_BANK_STATUSES = {
 }
 
 RECONCILE_NOTE = "Сверка с банком (GetState): уведомление от Т-Банка не приходило"
+
+# AUTHORIZED — деньги покупателя заблокированы, но не списаны: банк ждёт, пока
+# магазин подтвердит списание в личном кабинете Т-Банка. Так проходят Долями:
+# продавец подтверждает их руками, иногда через несколько дней. Холд живёт 3 дня
+# (включая день оплаты) — пока он не кончился, заказ нельзя отменять по таймеру
+AUTHORIZED_HINT = "деньги заблокированы, ждут подтверждения списания в кабинете Т-Банка (до 3 дней)"
+# Сколько сверка присматривает за такой попыткой — AUTHORIZED_WINDOW (models/payment.py):
+# столько же попытка держит заказ от отмены по таймеру
 
 # Свежую попытку фоновый проход не трогает: обычно вебхук приходит за секунды,
 # пусть засчитывает он. Иначе сверка и вебхук гоняются, и письмо может уйти дважды
@@ -118,6 +127,10 @@ async def apply_confirmed(
         payload, signature_ok=True, order=order, accepted=ok, note=note, ip=ip,
     ))
     if not ok:
+        # Банк деньги списал — попытка больше не «ждёт подтверждения», даже если
+        # мы оплату не засчитали. Иначе заказ с authorized-попыткой завис бы:
+        # таймер его не отменяет, а ручная отметка оплаты для него запрещена
+        await log_safely(db, log.confirm_attempt(payment_id, status="mismatch"))
         return False
 
     await log_safely(db, log.confirm_attempt(payment_id))
@@ -152,17 +165,63 @@ async def _fetch_state(payment_id: str, number: str) -> dict | None:
     previous = _last_status.get(payment_id)
     if status != previous:
         change = status if previous is None else f"{previous} → {status}"
-        final = " — платёж закрыт, больше не проверяю" if status in FINAL_BANK_STATUSES else ""
-        print(f"[reconcile] заказ {number}, платёж {payment_id}: {change}{final}")
+        if status in FINAL_BANK_STATUSES:
+            change += " — платёж закрыт, больше не проверяю"
+        elif status == "AUTHORIZED":
+            # Сами не засчитываем и Confirm не зовём: списание подтверждает магазин
+            change += f" — {AUTHORIZED_HINT}"
+        print(f"[reconcile] заказ {number}, платёж {payment_id}: {change}")
         _last_status[payment_id] = status
 
     if status in FINAL_BANK_STATUSES:
         _finished.add(payment_id)
-    elif status == "AUTHORIZED":
-        # Деньги заблокированы, но не списаны — так бывает при двухстадийной
-        # схеме, которой у нас нет. Сами не засчитываем: нужен Confirm
-        print(f"[reconcile] платёж {payment_id} в статусе AUTHORIZED — без Confirm не засчитываю")
     return state
+
+
+async def apply_bank_status(db: AsyncSession, payment_id: str | None, status: str | None) -> None:
+    """Отражает у попытки оплаты статус банка, который ещё не оплата.
+
+    AUTHORIZED: попытка становится authorized, и заказ перестаёт отменяться по
+    таймеру (см. OrderService._expire_stale_pending). Если таймер успел его
+    отменить — возвращаем в pending: деньги-то покупатель внёс. Повтор AUTHORIZED
+    (банк шлёт уведомления повторно) тоже чинит такой заказ — на случай, если
+    таймер отменил его одновременно с первым уведомлением.
+    Финальный статус закрывает попытку: authorized → released (холд снят),
+    new → closed. Обе — навсегда: уведомления приходят не по порядку, и
+    запоздавший AUTHORIZED после закрытия не должен снова заморозить заказ.
+
+    CONFIRMED сюда не приходит — его засчитывает apply_confirmed.
+    """
+    if not payment_id or not status:
+        return
+    result = await db.execute(select(PaymentAttempt).where(PaymentAttempt.payment_id == payment_id))
+    attempt = result.scalars().first()
+    if attempt is None:
+        return
+
+    if status == "AUTHORIZED" and attempt.status in ("new", "authorized"):
+        attempt.status = "authorized"
+        # сверка могла записать платёж в законченные — за холдом нужно следить
+        _finished.discard(payment_id)
+        # populate_existing: заказ мог лежать в сессии с прошлого чтения, а
+        # таймер — отменить его уже после; решать надо по свежему статусу
+        order = await db.get(Order, attempt.order_id, populate_existing=True)
+        if order is not None and order.status == "cancelled":
+            order.status = "pending"
+            print(f"[payments] заказ {order.number} снова ждёт: {AUTHORIZED_HINT}")
+        await db.commit()
+    elif status in FINAL_BANK_STATUSES and attempt.status in ("new", "authorized"):
+        attempt.status = "released" if attempt.status == "authorized" else "closed"
+        await db.commit()
+
+
+async def awaiting_confirmation(db: AsyncSession, order: Order) -> bool:
+    """Есть ли у заказа оплата, которую банк заблокировал и ждёт подтверждения магазина.
+
+    Запросом, а не order.awaiting_confirmation: тот загружен вместе с заказом,
+    а попытку мог только что перевести в authorized check_existing_payments."""
+    result = await db.execute(holding_attempt(order.id).limit(1))
+    return result.first() is not None
 
 
 async def _accept(db: AsyncSession, state: dict, order: Order) -> bool:
@@ -194,7 +253,7 @@ async def check_existing_payments(db: AsyncSession, order: Order) -> str | None:
         select(PaymentAttempt)
         .where(
             PaymentAttempt.order_id == order.id,
-            PaymentAttempt.status == "new",
+            PaymentAttempt.status.in_(("new", "authorized")),
             PaymentAttempt.payment_id.is_not(None),
         )
         .order_by(PaymentAttempt.id.desc())
@@ -210,9 +269,12 @@ async def check_existing_payments(db: AsyncSession, order: Order) -> str | None:
             if await _accept(db, state, order):
                 return None
             continue
+        await apply_bank_status(db, attempt.payment_id, status)
         if (
             live_url is None
             and status not in FINAL_BANK_STATUSES
+            # по заблокированному платежу платить уже нечего — ждём магазин
+            and status != "AUTHORIZED"
             and attempt.payment_url
             # админ мог поправить заказ — по старой ссылке ушла бы старая сумма,
             # и оплату потом не засчитали бы из-за расхождения
@@ -244,10 +306,19 @@ async def reconcile_due() -> dict:
             select(PaymentAttempt.payment_id, PaymentAttempt.created_at, Order.number)
             .join(Order, Order.id == PaymentAttempt.order_id)
             .where(
-                PaymentAttempt.status == "new",
                 PaymentAttempt.payment_id.is_not(None),
                 PaymentAttempt.created_at < now - MIN_ATTEMPT_AGE,
-                PaymentAttempt.created_at > now - timedelta(hours=settings.payment_reconcile_window_hours),
+                or_(
+                    and_(
+                        PaymentAttempt.status == "new",
+                        PaymentAttempt.created_at > now - timedelta(hours=settings.payment_reconcile_window_hours),
+                    ),
+                    # заблокированные ждут магазин дольше суток — следим, пока жив холд
+                    and_(
+                        PaymentAttempt.status == "authorized",
+                        PaymentAttempt.created_at > now - AUTHORIZED_WINDOW,
+                    ),
+                ),
                 Order.status.in_(UNPAID_STATUSES),
             )
             .order_by(PaymentAttempt.created_at.desc())
@@ -268,7 +339,10 @@ async def reconcile_due() -> dict:
                 await asyncio.sleep(REQUEST_DELAY_SECONDS)
             checked += 1
             state = await _fetch_state(payment_id, number)
-            if state is None or state.get("Status") != "CONFIRMED":
+            if state is None:
+                continue
+            if state.get("Status") != "CONFIRMED":
+                await apply_bank_status(db, payment_id, state.get("Status"))
                 continue
             order = await OrderService(db).get_by_number(number)
             if order is None or order.status not in UNPAID_STATUSES:
