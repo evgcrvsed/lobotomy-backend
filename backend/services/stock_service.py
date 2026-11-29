@@ -93,6 +93,7 @@ class StockService:
                 "product_id": product.id,
                 "collection_id": product.collection_id,
                 "name": product.name,
+                "slug": product.slug,
                 "color": product.color,
                 "is_hidden": product.is_hidden,
                 "image": _cover(product),
