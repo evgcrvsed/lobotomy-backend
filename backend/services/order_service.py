@@ -8,7 +8,7 @@ from sqlalchemy.orm import selectinload
 from backend.config import settings
 from backend.models import DeliveryMethod, Order, OrderItem, Product, User, holding_attempt
 from backend.schemas.order import OrderCreate
-from backend.services.order_email import send_order_confirmation, send_tracking_notice
+from backend.services.order_email import send_order_confirmation, send_ready_notice, send_tracking_notice
 
 
 class OrderError(Exception):
@@ -196,6 +196,25 @@ class OrderService:
         # способ доставки нужен ради названия перевозчика — оно правится в админке
         await send_tracking_notice(order, method.scalar_one_or_none(), tracking)
 
+    async def send_ready_email(self, order: Order) -> bool:
+        """Письмо «заказ приехал — можно забирать». Возвращает True, если отправили.
+
+        Зовёт его синхронизация со СДЭК после каждой проверки заказа, поэтому
+        условие — состояние, а не переход: заказ в ready, а письма ещё не было.
+        Если письмо не ушло, отметки нет — следующая проверка попробует снова.
+        """
+        if order.status != "ready" or order.ready_notice_sent_at is not None:
+            return False
+
+        method = await self.db.execute(
+            select(DeliveryMethod).where(DeliveryMethod.code == order.delivery_method)
+        )
+        # способ целиком: из него и название перевозчика, и подпись к адресу пункта
+        await send_ready_notice(order, method.scalar_one_or_none())
+        order.ready_notice_sent_at = datetime.now(timezone.utc)
+        await self.db.commit()
+        return True
+
     async def list_active(self) -> list[Order]:
         """Заказы, с которыми ещё есть работа.
 
@@ -306,6 +325,8 @@ class OrderService:
             # номер новый — пусть ближайший проход СДЭК проверит его сразу,
             # не дожидаясь окна перепроверки
             order.cdek_checked_at = None
+            # и письмо «можно забирать» должно прийти уже про новую посылку
+            order.ready_notice_sent_at = None
         await self.db.commit()
         await self.db.refresh(order, attribute_names=["items"])
         return order

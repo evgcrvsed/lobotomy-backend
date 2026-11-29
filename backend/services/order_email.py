@@ -187,24 +187,30 @@ def _link(url: str, color: str = "#111111") -> str:
     )
 
 
-def build_tracking_html(order: Order, delivery: DeliveryMethod | None, tracking: str) -> str:
+def _carrier(order: Order, delivery: DeliveryMethod | None) -> str:
     # название перевозчика берём из способа доставки: его правит админ,
     # и в письме должно стоять то же слово, что покупатель выбирал при заказе
-    carrier = delivery.label if delivery else order.delivery_method
+    return delivery.label if delivery else order.delivery_method
 
+
+def _track_rows(order: Order, tracking: str) -> str:
+    """Строки «Трек-номер» и «Отследить» — общие для писем с треком и «можно забирать»."""
     template = CARRIER_TRACK_URLS.get(order.delivery_method)
     # трек подставляется в строку запроса — пробел или кириллица сломали бы адрес
     track_url = template.format(tracking=quote(tracking, safe="")) if template and tracking else None
 
-    rows = _row("Перевозчик", escape(carrier))
-    rows += _row("Трек-номер", f"<strong>{escape(tracking)}</strong>")
+    rows = _row("Трек-номер", f"<strong>{escape(tracking)}</strong>")
     if track_url:
         rows += _row("Отследить", _link(track_url))
+    return rows
 
+
+def _delivery_letter(heading: str, rows: str) -> str:
+    """Каркас коротких писем о доставке: заголовок, строки, поддержка, адрес сайта."""
     return f"""
 <div style="{_TEXT};max-width:520px;margin:0 auto;padding:8px">
   <p style="font-size:17px;font-weight:700;margin:0 0 20px">
-    {escape(TRACKING_HEADING.format(number=order.number))}</p>
+    {escape(heading)}</p>
 
   {rows}
 
@@ -216,6 +222,12 @@ def build_tracking_html(order: Order, delivery: DeliveryMethod | None, tracking:
 """.strip()
 
 
+def build_tracking_html(order: Order, delivery: DeliveryMethod | None, tracking: str) -> str:
+    rows = _row("Перевозчик", escape(_carrier(order, delivery)))
+    rows += _track_rows(order, tracking)
+    return _delivery_letter(TRACKING_HEADING.format(number=order.number), rows)
+
+
 async def send_tracking_notice(order: Order, delivery: DeliveryMethod | None, tracking: str) -> None:
     """Трек берём аргументом, а не из order.tracking_number: кнопка шлёт то,
     что сейчас в поле админки, даже если его ещё не сохранили."""
@@ -223,5 +235,43 @@ async def send_tracking_notice(order: Order, delivery: DeliveryMethod | None, tr
         to=order.email,
         subject=TRACKING_SUBJECT.format(number=order.number),
         html=build_tracking_html(order, delivery, tracking),
+        from_address=f'"LOBOTOMY" <{settings.email_from_orders}>',
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Письмо «заказ приехал — можно забирать». Уходит само, один раз на посылку:
+# когда СДЭК сообщает, что заказ принят в пункт выдачи или заложен в постамат
+# (наш статус ready — см. services/cdek_sync.py). У Почты России такого статуса
+# нет — она не опрашивается, поэтому и письма по ней нет.
+#
+# ТЕКСТ ПИСЬМА РЕДАКТИРУЕТСЯ ТУТ: тема — в READY_SUBJECT, заголовок —
+# в READY_HEADING, фраза под заголовком — в READY_TEXT. {number} подставится
+# номером заказа.
+# ─────────────────────────────────────────────────────────────────────────────
+
+READY_SUBJECT = "Заказ {number} приехал — можно забирать"
+READY_HEADING = "Заказ {number} приехал — можно забирать"
+READY_TEXT = "Посылка ждёт вас в пункте выдачи. Срок хранения там ограничен, поэтому лучше не затягивать."
+
+
+def build_ready_html(order: Order, delivery: DeliveryMethod | None) -> str:
+    # подпись к адресу — та же, что покупатель видел у этого поля при оформлении
+    point_label = delivery.point_label if delivery else "Пункт выдачи"
+
+    rows = f'<p style="{_ROW};margin-bottom:18px">{escape(READY_TEXT)}</p>'
+    rows += _row("Перевозчик", escape(_carrier(order, delivery)))
+    if order.pickup_point:
+        rows += _row(point_label, escape(order.pickup_point))
+    if order.tracking_number:
+        rows += _track_rows(order, order.tracking_number)
+    return _delivery_letter(READY_HEADING.format(number=order.number), rows)
+
+
+async def send_ready_notice(order: Order, delivery: DeliveryMethod | None) -> None:
+    await send_email(
+        to=order.email,
+        subject=READY_SUBJECT.format(number=order.number),
+        html=build_ready_html(order, delivery),
         from_address=f'"LOBOTOMY" <{settings.email_from_orders}>',
     )

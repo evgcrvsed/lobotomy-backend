@@ -26,6 +26,8 @@ from backend.services.cdek_service import (
     latest_status,
     parse_cdek_datetime,
 )
+from backend.services.email_service import EmailNotConfiguredError, EmailSendError
+from backend.services.order_service import OrderService
 
 # Коды СДЭК -> наш статус заказа.
 # Всё, чего здесь нет (транзит, склады, перевозчики) — это «в пути», то есть shipped.
@@ -88,6 +90,20 @@ async def sync_order(order: Order, client: httpx.AsyncClient) -> bool:
     return apply_entity(order, entity)
 
 
+async def notify_ready(db: AsyncSession, order: Order) -> None:
+    """Письмо «заказ приехал — можно забирать», если заказ стал ready и письма ещё не было.
+
+    Ошибка почты не должна ронять опрос: статус уже записан, а письмо без
+    отметки повторится на следующей проверке этого заказа. httpx.HTTPError —
+    отдельно: send_email не заворачивает сетевые сбои в EmailSendError.
+    """
+    try:
+        if await OrderService(db).send_ready_email(order):
+            print(f"[cdek] заказ {order.number}: письмо «можно забирать» ушло на {order.email}")
+    except (EmailNotConfiguredError, EmailSendError, httpx.HTTPError) as e:
+        print(f"[cdek] заказ {order.number}: письмо «можно забирать» не ушло — {e}")
+
+
 async def _due_orders(db: AsyncSession) -> list[Order]:
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(minutes=settings.cdek_recheck_minutes)
@@ -147,6 +163,8 @@ async def sync_due_orders() -> dict:
                 except (CdekNotConfigured, CdekError) as e:
                     print(f"[cdek] заказ {order.number}: {e}")
                     break  # СДЭК недоступен целиком — остальные ждут следующего прохода
+
+                await notify_ready(db, order)
 
                 # пауза между запросами, но не после последнего
                 if i + 1 < len(orders):

@@ -49,6 +49,10 @@ class Order(Base):
     # Когда отправили письмо с номером заказа. Пусто — ещё не отправляли:
     # Т-Банк повторяет уведомление, и без этой отметки письмо ушло бы несколько раз
     confirmation_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Когда отправили письмо «заказ приехал — можно забирать». Пусто — ещё не отправляли:
+    # заказ лежит в пункте выдачи несколько проверок СДЭК подряд, и без отметки
+    # письмо уходило бы на каждой. Сбрасывается, если сменили трек-номер
+    ready_notice_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan"

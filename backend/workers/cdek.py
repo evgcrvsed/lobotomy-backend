@@ -25,8 +25,10 @@ from backend.errors import setup_logging
 from backend.services.cdek_service import is_configured
 from backend.services.cdek_sync import poll_forever
 
-# Таблица, ради которой воркер и живёт: пока backend её не создал, работать не с чем
+# Ждём не просто таблицу заказов, а колонку отметки о письме «можно забирать»:
+# её досоздаёт backend на старте, и до этого выборка заказов падала бы
 REQUIRED_TABLE = "orders"
+REQUIRED_COLUMN = "ready_notice_sent_at"
 SCHEMA_WAIT_SECONDS = 180
 SCHEMA_RETRY_SECONDS = 3
 # Как часто просыпается ненастроенный воркер — просто чтобы поймать сигнал
@@ -34,7 +36,7 @@ IDLE_SLEEP_SECONDS = 3600
 
 
 async def wait_for_schema() -> bool:
-    """Ждёт, пока backend поднимет базу и создаст таблицы.
+    """Ждёт, пока backend поднимет базу и создаст таблицы с нужными колонками.
 
     DDL здесь принципиально не выполняем: два процесса, одновременно
     делающих create_all/ALTER, блокируют друг друга на ровном месте.
@@ -46,12 +48,18 @@ async def wait_for_schema() -> bool:
     while waited < SCHEMA_WAIT_SECONDS:
         try:
             async with AsyncSessionLocal() as db:
-                found = await db.scalar(text(f"SELECT to_regclass('public.{REQUIRED_TABLE}')"))
+                found = await db.scalar(
+                    text(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name = :table AND column_name = :column"
+                    ),
+                    {"table": REQUIRED_TABLE, "column": REQUIRED_COLUMN},
+                )
             if found is not None:
                 if waited:
                     print(f"[cdek] база готова (ждали {waited} с)")
                 return True
-            reason = f"таблицы {REQUIRED_TABLE} ещё нет"
+            reason = f"колонки {REQUIRED_TABLE}.{REQUIRED_COLUMN} ещё нет"
         except (SQLAlchemyError, OSError) as e:
             # база ещё не поднялась — это норма в первые секунды после compose up
             reason = f"база недоступна: {type(e).__name__}"

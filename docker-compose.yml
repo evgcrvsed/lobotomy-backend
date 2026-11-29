@@ -83,10 +83,13 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/lobotomy
-      # СДЭК — единственная внешняя система, которая нужна этому процессу.
-      # Пустой CLIENT_ID — воркер сразу завершится с понятной строкой в логе.
+      # СДЭК — откуда берутся статусы. Пустой CLIENT_ID — воркер простаивает.
       CDEK_CLIENT_ID: ${CDEK_CLIENT_ID:-}
       CDEK_CLIENT_SECRET: ${CDEK_CLIENT_SECRET:-}
+      # Заказ приехал в пункт выдачи — воркер шлёт покупателю письмо «можно забирать»
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM_ORDERS: ${EMAIL_FROM_ORDERS:-orders@lobo1omy.store}
+      SITE_URL: ${SITE_URL:-https://lobo1omy.store}
     depends_on:
       db:
         condition: service_healthy

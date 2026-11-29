@@ -21,7 +21,7 @@ from backend.schemas.order import (
 )
 from backend.services.auth_service import client_ip, get_current_admin, get_current_user, get_optional_user
 from backend.services.cdek_service import CdekError
-from backend.services.cdek_sync import sync_order
+from backend.services.cdek_sync import notify_ready, sync_order
 from backend.services.email_service import EmailNotConfiguredError, EmailSendError
 from backend.services.order_service import OrderError, OrderService
 from backend.services.payment_log_service import PaymentLogService, log_safely
@@ -334,6 +334,8 @@ async def sync_cdek(number: str, db: DbDep):
     except CdekError as e:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
+    # стал ready — покупателю письмо «можно забирать»; сбой почты кнопку не ломает
+    await notify_ready(db, order)
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
     return order
