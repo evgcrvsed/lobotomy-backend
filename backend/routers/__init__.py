@@ -6,6 +6,7 @@ from backend.routers.payments import router as PaymentsRouter
 from backend.routers.products import router as ProductsRouter
 from backend.routers.promo_codes import router as PromoCodesRouter
 from backend.routers.settings import router as SettingsRouter
+from backend.routers.stock import router as StockRouter
 from backend.routers.uploads import router as UploadsRouter
 from backend.routers.visits import router as VisitsRouter
 
@@ -18,6 +19,7 @@ __all__ = [
     "ProductsRouter",
     "PromoCodesRouter",
     "SettingsRouter",
+    "StockRouter",
     "UploadsRouter",
     "VisitsRouter",
 ]

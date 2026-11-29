@@ -11,6 +11,7 @@ from backend.models.product_image import ProductImage
 from backend.models.product_size import ProductSize
 from backend.models.promo_code import PromoCode
 from backend.models.site_setting import SiteSetting
+from backend.models.stock_item import StockItem
 from backend.models.user import User
 from backend.models.visit import Visit
 
@@ -50,6 +51,7 @@ __all__ = [
     "ProductSize",
     "PromoCode",
     "SiteSetting",
+    "StockItem",
     "User",
     "Visit",
 ]

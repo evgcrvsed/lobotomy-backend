@@ -25,6 +25,7 @@ from backend.schemas.product import (
     ProductVisibilityUpdate,
 )
 from backend.schemas.promo_code import PromoCodeCreate, PromoCodeResponse
+from backend.schemas.stock import StockProductResponse, StockSizeResponse, StockUpdate
 from backend.schemas.user import (
     AuthResponse,
     EmailCodeRequest,
@@ -65,6 +66,9 @@ __all__ = [
     "ProductVisibilityUpdate",
     "PromoCodeCreate",
     "PromoCodeResponse",
+    "StockProductResponse",
+    "StockSizeResponse",
+    "StockUpdate",
     "UserResponse",
     "UserUpdate",
     "VkLoginRequest",

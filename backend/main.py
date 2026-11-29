@@ -21,6 +21,7 @@ from backend.routers import (
     ProductsRouter,
     PromoCodesRouter,
     SettingsRouter,
+    StockRouter,
     UploadsRouter,
     VisitsRouter,
 )
@@ -288,3 +289,5 @@ app.include_router(DeliveryRouter)
 app.include_router(SettingsRouter)
 app.include_router(ExportsRouter)
 app.include_router(VisitsRouter)
+# Таблицу stock_items заводит create_all в lifespan — она новая, ALTER ей не нужен
+app.include_router(StockRouter)

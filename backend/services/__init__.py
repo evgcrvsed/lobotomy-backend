@@ -20,6 +20,12 @@ from backend.services.product_service import CollectionNotFoundError, ProductInO
 from backend.services.promo_code_service import PromoCodeService, PromoCodeTakenError
 from backend.services.slugs import slugify
 from backend.services.stats_service import StatsError, StatsService, resolve_period
+from backend.services.stock_service import (
+    StockConflictError,
+    StockProductNotFoundError,
+    StockService,
+    StockSizeNotFoundError,
+)
 from backend.services.tinkoff_service import TinkoffError, init_payment, verify_notification
 from backend.services.visit_service import VisitService, classify
 
@@ -39,6 +45,10 @@ __all__ = [
     "PromoCodeTakenError",
     "StatsError",
     "StatsService",
+    "StockConflictError",
+    "StockProductNotFoundError",
+    "StockService",
+    "StockSizeNotFoundError",
     "TinkoffError",
     "VisitService",
     "VkAuthError",
