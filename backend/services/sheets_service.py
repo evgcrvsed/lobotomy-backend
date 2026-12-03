@@ -135,6 +135,13 @@ def rgb(r: int, g: int, b: int) -> dict:
     return {"red": r / 255, "green": g / 255, "blue": b / 255}
 
 
+# Шапка любого листа выгрузки: персиковая заливка, жирный чёрный текст
+HEADER_FORMAT = {
+    "backgroundColor": rgb(255, 204, 153),
+    "textFormat": {"bold": True, "foregroundColor": rgb(0, 0, 0)},
+}
+
+
 def sheet_title(name: str) -> str:
     """Название листа из названия товара — с оглядкой на запреты Google."""
     cleaned = "".join(" " if ch in FORBIDDEN_IN_TITLE else ch for ch in (name or ""))
@@ -340,6 +347,9 @@ class GoogleSheet:
         self._moved_out: dict[str, set[tuple[str, ...]]] = defaultdict(set)
         # и ключи всех строк, что лежат теперь в архиве
         self._archived: set[tuple[str, ...]] = set()
+        # Строки заказов, какими они легли на лист в этом проходе (без хвоста
+        # из строк вне выгрузки), в порядке HEADERS. По ним считается сводка Stats.
+        self.synced: dict[str, list[list]] = {}
 
     # ---------- листы ----------
 
@@ -373,10 +383,7 @@ class GoogleSheet:
             return
         last = rowcol_to_a1(1, len(self.HEADERS))
         ws.update(values=[self.HEADERS], range_name="A1")
-        ws.format(f"A1:{last}", {
-            "backgroundColor": rgb(255, 204, 153),
-            "textFormat": {"bold": True, "foregroundColor": rgb(0, 0, 0)},
-        })
+        ws.format(f"A1:{last}", HEADER_FORMAT)
         ws.freeze(rows=1)
 
     def _ensure_grid(self, ws: gspread.Worksheet, rows: int) -> None:
@@ -387,6 +394,71 @@ class GoogleSheet:
         """
         if ws.row_count < rows:
             ws.add_rows(rows - ws.row_count)
+
+    # ---------- сводка ----------
+
+    def write_table(
+        self,
+        title: str,
+        rows: list[list],
+        formats: list[list[dict | None]] | None = None,
+        *,
+        index: int = 0,
+    ) -> None:
+        """Лист, который целиком ведёт выгрузка (сводка Stats): переписывается полностью.
+
+        Ручной работы на таком листе нет — ни Status, ни цветов владельца, — так что
+        сверять не с чем: прежнее содержимое и оформление стираются, пишется новое.
+        Всё одним batchUpdate (он атомарный — недописанной сводки не бывает):
+        очистить лист, записать таблицу, закрепить шапку, подогнать ширину столбцов.
+
+        formats — оформление ячеек, построчно, как rows (None — по умолчанию).
+        Листа нет — он создаётся на позиции index (0 — первой вкладкой).
+        """
+        width = max((len(r) for r in rows), default=1)
+        if self.exists(title):
+            ws = self.ws(title)
+        else:
+            ws = self.sh.add_worksheet(
+                title=title, rows=max(len(rows) + 20, NEW_SHEET_ROWS), cols=width, index=index,
+            )
+            self._ws_cache[title] = ws
+        self._ensure_grid(ws, len(rows))
+        if ws.col_count < width:
+            ws.add_cols(width - ws.col_count)
+
+        formats = formats or []
+        cells = []
+        for r, row in enumerate(rows):
+            row_formats = formats[r] if r < len(formats) else []
+            cells.append({"values": [
+                _cell_data(row[c] if c < len(row) else "", row_formats[c] if c < len(row_formats) else None)
+                for c in range(width)
+            ]})
+
+        sheet_id = ws.id
+        self.sh.batch_update({"requests": [
+            # без индексов — весь лист: стираем значения и оформление прошлой сводки
+            {"updateCells": {"range": {"sheetId": sheet_id}, "fields": "userEnteredValue,userEnteredFormat"}},
+            {"updateCells": {
+                "range": {
+                    "sheetId": sheet_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": len(rows),
+                    "startColumnIndex": 0,
+                    "endColumnIndex": width,
+                },
+                "rows": cells,
+                "fields": "userEnteredValue,userEnteredFormat",
+            }},
+            {"updateSheetProperties": {
+                "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
+                "fields": "gridProperties.frozenRowCount",
+            }},
+            {"autoResizeDimensions": {
+                "dimensions": {"sheetId": sheet_id, "dimension": "COLUMNS", "startIndex": 0, "endIndex": width},
+            }},
+        ]})
 
     # ---------- порядок столбцов ----------
 
@@ -567,6 +639,19 @@ class GoogleSheet:
 
         return matched, claimed
 
+    def key_of(self, data: dict) -> tuple[str, ...]:
+        """Ключ строки выгрузки (dict по названиям столбцов) — тот же, что у строки листа."""
+        return self._key([data.get(h, "") for h in self.HEADERS])
+
+    def match(self, rows: list[dict], pool: dict[tuple[str, ...], SheetRow]) -> dict[int, tuple[str, ...]]:
+        """Какие из строк выгрузки — это какие строки из pool (по той же лесенке ключей).
+
+        Возвращает {номер строки в rows: ключ строки из pool}; каждая строка pool
+        достаётся не больше чем одной строке rows.
+        """
+        matched, _ = self._match([self._row_for(data) for data in rows], pool)
+        return matched
+
     def _row_for(self, data: dict, new_status: str | None = None) -> tuple[tuple[str, ...], list]:
         """Проверяет поля строки, раскладывает её по столбцам и считает ключ.
 
@@ -682,6 +767,7 @@ class GoogleSheet:
         group_header: str | None = "Размер",
         *,
         carry_from: list[str] | tuple[str, ...] = (),
+        carry_keys: dict[str, set[tuple[str, ...]]] | None = None,
         archive: bool = False,
         new_status: str | None = None,
     ) -> tuple[int, int, int]:
@@ -695,13 +781,17 @@ class GoogleSheet:
 
         Строка может переехать и с другого листа. carry_from — листы, где искать
         присланную строку, которой нет на этом: найденная приезжает со своими
-        Status и цветами, как при вырезании и вставке. archive=True — этот лист
-        архив («Выполненные»): строки, которые он забрал или которые в нём уже
-        лежат, с листов, перекладываемых после него, убираются, а не уезжают им
-        в хвост. Поэтому архив перекладывают первым: не записался он — с листов
-        товаров ещё ничего не убрано, и отметки владельца целы. Убирается только
-        то, что действительно лежит в архиве; строка, вписанная руками, с тем же
-        номером заказа, но своим размером остаётся на месте.
+        Status и цветами, как при вырезании и вставке. carry_keys — {лист: ключи}:
+        забирать с каждого листа только эти строки (для «Манибэка» — только
+        отмеченные). По листам, а не просто по ключам: у строки товара и её копии
+        на «Мультизаказе» ключ один, а отметка может стоять лишь на одной из них.
+        archive=True — этот лист архив
+        («Выполненные», «Манибэк»): строки, которые он забрал или которые в нём
+        уже лежат, с листов, перекладываемых после него, убираются, а не уезжают
+        им в хвост. Поэтому архивы перекладывают первыми: не записался архив —
+        с остальных листов ещё ничего не убрано, и отметки владельца целы.
+        Убирается только то, что действительно лежит в архиве; строка, вписанная
+        руками, с тем же номером заказа, но своим размером остаётся на месте.
 
         new_status — Status строки, которой не нашлось нигде (см. _row_for).
 
@@ -713,8 +803,11 @@ class GoogleSheet:
             return 0, 0, 0  # убирать не из чего, а создавать пустой лист незачем
 
         on_sheet = self.index(title)  # заодно создаёт лист, если его ещё нет
-        # что отсюда уже переехало в архив (или лежит там же) — этому листу не принадлежит
-        gone = set() if archive else (self._moved_out[title] | (on_sheet.keys() & self._archived))
+        # что отсюда уже переехало в архив (или лежит там же) — этому листу не
+        # принадлежит. У архива это строки, забранные архивом, переложенным раньше
+        # («Манибэк» раньше «Выполненных»); свои строки архива сюда не попадают —
+        # в _archived они окажутся только после его же записи.
+        gone = self._moved_out[title] | (on_sheet.keys() & self._archived)
         if not rows and not gone:
             return 0, 0, 0  # заказов у листа нет, и убирать нечего — не перекладываем
         existing = {key: found for key, found in on_sheet.items() if key not in gone}
@@ -738,7 +831,11 @@ class GoogleSheet:
                 break
             if source == title or not self.exists(source):
                 continue
-            pool = {k: v for k, v in self.index(source).items() if k not in self._moved_out[source]}
+            allowed = None if carry_keys is None else carry_keys.get(source, set())
+            pool = {
+                k: v for k, v in self.index(source).items()
+                if k not in self._moved_out[source] and (allowed is None or k in allowed)
+            }
             found_there, taken = self._match([prepared[i] for i in leftovers], pool)
             for j, key in found_there.items():
                 carried[leftovers[j]] = pool[key]
@@ -774,6 +871,7 @@ class GoogleSheet:
         if archive:
             # записалось — теперь эти строки живут здесь, остальным листам их не держать
             self._archived |= {key for key, _ in prepared}
+        self.synced[title] = [row for row, _ in ordered]
         return added, updated, moved
 
     def add_order(self, title: str, data: dict) -> bool:

@@ -10,9 +10,13 @@
 в выгрузке уже нет, не удаляются, а сдвигаются вниз. Отметок «выгружено»
 в базе нет: что уже в таблице, знает сама таблица.
 
-Единственное, что уходит с листа товара, — заказ, который покупатель получил:
-его строки вместе с отметками и цветами переезжают на лист «Выполненные»
-(DONE_TITLE). Сначала они появляются там и только потом исчезают с листа товара.
+С листа товара уходят только две вещи — обе вместе с отметками и цветами:
+заказ, который покупатель получил (на лист «Выполненные», DONE_TITLE), и строка,
+которую владелец отметил «манибэк» (на лист «Манибэк», REFUND_TITLE). Сначала
+строки появляются там и только потом исчезают с листа товара.
+
+В конце прохода пересобирается сводка Stats (STATS_TITLE): по строке на позицию —
+сколько штук в каком статусе и на какую сумму надо заказать и уже заказано.
 Поэтому кнопку можно жать сколько угодно, и заказ от этого не задвоится.
 
 Строки на листе товара идут по размеру, и между размерами лежит пустая строка:
@@ -38,7 +42,13 @@ from backend.config import settings
 from backend.database import AsyncSessionLocal
 from backend.models import DeliveryMethod, ExportJob, Order, Product
 from backend.models.export_job import MESSAGE_LIMIT
-from backend.services.sheets_service import GoogleSheet, sheet_title, size_sort_key
+from backend.services.sheets_service import (
+    HEADER_FORMAT,
+    GoogleSheet,
+    sheet_title,
+    size_group,
+    size_sort_key,
+)
 from backend.services.stats_service import REPORT_TZ
 
 # Выгружаем то, за что деньги пришли: неоплаченные и брошенные заказы отшивать
@@ -64,6 +74,35 @@ DONE_STATUSES = ("delivered",)
 # Status строки, которая попала в архив, ни разу не побывав на листе товара
 # (заказ доехал между двумя выгрузками): владелец её не вёл — и мы не выдумываем
 DONE_NEW_STATUS = ""
+
+# Возвраты. Строка, у которой владелец поставил Status «манибэк», уезжает на свой
+# лист — с листа товара, «Мультизаказа» или из «Выполненных», вместе с отметкой
+# и цветами: шить её не нужно, и в Stats ей не место. Решает отметка, а не база —
+# в базе возврат никак не помечен. Лист — архив: попавшее туда само не уходит,
+# даже если поменять там Status (вернуть строку можно только руками), и туда
+# не дотягивается «Выполненные», если заказ потом всё-таки вручили.
+REFUND_TITLE = "Манибэк"
+REFUND_STATUS = "Манибэк"
+
+# Сводка по позициям: сколько штук в каком статусе и на какую сумму. Позиция —
+# это лист товара; считаются только заказы в работе (полученные уже в архиве,
+# отменённые в выгрузку не попадают). Лист целиком пересобирается при каждой
+# выгрузке — руками на нём ничего не ведут, и правки там не сохранятся.
+STATS_TITLE = "Stats"
+# Статусы, которые считаем по отдельности, — как их пишет владелец. Регистр
+# не важен, одна опечатка прощается («закзано» — это «заказано»); всё прочее
+# (пусто, что-то своё) — в «Другие». Возвратов здесь нет: строки с «манибэк»
+# уезжают на свой лист. «Не пошито» — это и есть «надо заказать»: с ним
+# выгрузка ставит новую строку, а заказав отшив, владелец меняет его на «Заказано».
+STATS_KINDS = ("Не пошито", "Заказано", "Пошито", "Отправлено")
+STATS_OTHER = "Другие"
+STATS_HEADERS = [
+    "Позиция",
+    "Не пошито, шт", "Заказано, шт", "Пошито, шт", "Отправлено, шт", "Другие, шт",
+    "Надо заказать, ₽", "Заказано, ₽",
+    "Надо заказать по размерам",
+]
+MONEY_FORMAT = {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}
 
 
 class SheetsNotConfigured(Exception):
@@ -206,6 +245,188 @@ def build_pages(
     return pages
 
 
+def _normalize(text) -> str:
+    return " ".join(str(text or "").lower().replace("ё", "е").split())
+
+
+def _one_edit_apart(a: str, b: str) -> bool:
+    """Строки равны или отличаются одной буквой: пропущенной, лишней или другой."""
+    if abs(len(a) - len(b)) > 1:
+        return False
+    i = j = edits = 0
+    while i < len(a) and j < len(b):
+        if a[i] == b[j]:
+            i += 1
+            j += 1
+            continue
+        edits += 1
+        if edits > 1:
+            return False
+        if len(a) > len(b):
+            i += 1
+        elif len(a) < len(b):
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return edits + (len(a) - i) + (len(b) - j) <= 1
+
+
+_KINDS_NORMALIZED = {_normalize(kind): kind for kind in STATS_KINDS}
+
+
+def status_kind(status) -> str:
+    """К какому столбцу сводки относится Status строки (STATS_KINDS или STATS_OTHER)."""
+    text = _normalize(status)
+    if not text:
+        return STATS_OTHER
+    for norm, kind in _KINDS_NORMALIZED.items():
+        if _one_edit_apart(text, norm):
+            return kind
+    return STATS_OTHER
+
+
+def is_refund(status) -> bool:
+    """Отметка о возврате: «манибэк», без учёта регистра и с одной опечаткой («манибек»)."""
+    text = _normalize(status)
+    return bool(text) and _one_edit_apart(text, _normalize(REFUND_STATUS))
+
+
+def _route_refunds(
+    sheet: GoogleSheet,
+    pages: dict[str, list[dict]],
+    ours: list[str],
+) -> tuple[list[dict], list[str], dict[str, set[tuple[str, ...]]]]:
+    """Какие строки едут в «Манибэк»; снимает их со всех прочих страниц выгрузки.
+
+    ours — листы с нашими столбцами (их и смотрим). Возвращает (строки для
+    «Манибэка», листы, откуда их забирать, {лист: ключи отмеченных на нём строк} —
+    забирать можно только их: не соседнюю позицию того же заказа и не копию
+    строки с другого листа, где отметки нет).
+
+    Отметки ищем сначала на листах товаров — там основная строка, — потом в
+    «Выполненных» и на «Мультизаказе». Что уже лежит в «Манибэке», там и остаётся.
+    Строку из базы сводим с отмеченной той же лесенкой ключей, что и при
+    перекладке листа (правка размера в заказе не уведёт строку обратно в шитьё).
+    Отмеченная строка, которой в выгрузке нет (заказ отменили или удалили),
+    переезжает как лежит.
+    """
+    status_col = GoogleSheet.HEADERS.index("Status")
+    pool: dict[tuple[str, ...], tuple] = {}
+    if REFUND_TITLE in ours:
+        pool.update(sheet.index(REFUND_TITLE))
+    order = [t for t in ours if t not in (REFUND_TITLE, DONE_TITLE, MULTI_ORDER_TITLE)]
+    order += [t for t in (DONE_TITLE, MULTI_ORDER_TITLE) if t in ours]
+    sources = []
+    allowed: dict[str, set[tuple[str, ...]]] = {}
+    for title in order:
+        marked = {
+            key: found for key, found in sheet.index(title).items()
+            if key not in pool and is_refund(found[1][status_col])
+        }
+        if marked:
+            sources.append(title)
+            allowed[title] = set(marked)
+            pool.update(marked)
+    if not pool:
+        return [], [], {}
+
+    unique: dict[tuple[str, ...], dict] = {}
+    for rows in pages.values():
+        for row in rows:
+            unique.setdefault(sheet.key_of(row), row)
+    from_db = list(unique.values())
+    matched = sheet.match(from_db, pool)
+    refund_rows = [from_db[i] for i in matched]
+    routed = {sheet.key_of(row) for row in refund_rows}
+    for title in pages:
+        pages[title] = [row for row in pages[title] if sheet.key_of(row) not in routed]
+
+    for key in pool.keys() - set(matched.values()):
+        data = dict(zip(GoogleSheet.HEADERS, pool[key][1]))
+        data.pop("Status")
+        if str(data["Order ID"]).strip() and str(data["Товар"]).strip():
+            refund_rows.append(data)
+    refund_rows.sort(key=lambda r: (str(r["Дата заказа"]), str(r["Order ID"]), str(r["Товар"]), str(r["Цвет"])))
+    return refund_rows, sources, allowed
+
+
+def _pieces(size_cell) -> int:
+    """Сколько штук в строке: количество живёт в ячейке размера («M × 2»)."""
+    text = str(size_cell or "")
+    if "×" not in text:
+        return 1
+    tail = text.split("×", 1)[1].strip()
+    return int(tail) if tail.isdigit() else 1
+
+
+def _rubles(value) -> int:
+    """«Заплачено» из строки. Из базы приходит число; на всякий случай — и текст."""
+    if isinstance(value, (int, float)):
+        return int(value)
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _sizes_text(to_order: dict[tuple[str, str], int]) -> str:
+    """«S — 2, M — 1»; если у позиции несколько цветов — по цветам через «;»."""
+    def sizes(color: str) -> str:
+        items = sorted(
+            ((size, n) for (c, size), n in to_order.items() if c == color),
+            key=lambda item: size_sort_key(item[0]),
+        )
+        return ", ".join(f"{size or 'без размера'} — {n}" for size, n in items)
+
+    colors = sorted({color for color, _ in to_order}, key=str.casefold)
+    if len(colors) <= 1:
+        return sizes(colors[0]) if colors else ""
+    return "; ".join(f"{color or 'без цвета'}: {sizes(color)}" for color in colors)
+
+
+def build_stats(
+    rows_by_title: dict[str, list[dict]],
+    updated_at: datetime,
+) -> tuple[list[list], list[list[dict | None]]]:
+    """Таблица сводки и её оформление: строка на позицию, внизу — итого.
+
+    Штуки считаются по ячейке размера («M × 2» — две), суммы — по «Заплачено»
+    этой строки. Позиции без заказов в работе в сводку не попадают.
+    """
+    table: list[list] = [list(STATS_HEADERS)]
+    totals = [0] * 7  # пять столбцов штук и два — рублей
+    for title in sorted(rows_by_title, key=str.casefold):
+        rows = rows_by_title[title]
+        if not rows:
+            continue
+        pieces = dict.fromkeys((*STATS_KINDS, STATS_OTHER), 0)
+        rubles = dict.fromkeys(("Не пошито", "Заказано"), 0)
+        to_order: dict[tuple[str, str], int] = defaultdict(int)
+        for row in rows:
+            kind = status_kind(row.get("Status"))
+            count = _pieces(row.get("Размер"))
+            pieces[kind] += count
+            if kind in rubles:
+                rubles[kind] += _rubles(row.get("Заплачено"))
+            if kind == "Не пошито":
+                color = str(row.get("Цвет") or "").strip()
+                to_order[(color, size_group(row.get("Размер")))] += count
+        numbers = [*(pieces[k] for k in (*STATS_KINDS, STATS_OTHER)), rubles["Не пошито"], rubles["Заказано"]]
+        totals = [t + n for t, n in zip(totals, numbers)]
+        table.append([title, *numbers, _sizes_text(to_order)])
+    table.append(["Итого", *totals, ""])
+    table.append([])
+    table.append([f"Обновлено {updated_at:%d.%m.%Y %H:%M} (МСК)"])
+
+    bold = {"textFormat": {"bold": True}}
+    money_cols = (6, 7)
+    formats: list[list[dict | None]] = [[HEADER_FORMAT] * len(STATS_HEADERS)]
+    for line in table[1:-3]:
+        formats.append([MONEY_FORMAT if c in money_cols else None for c in range(len(line))])
+    total_line = len(table) - 3
+    formats.append([{**bold, **(MONEY_FORMAT if c in money_cols else {})} for c in range(len(table[total_line]))])
+    return table, formats
+
+
 async def collect_pages(db: AsyncSession) -> dict[str, list[dict]]:
     """Готовит строки для выгрузки. В Google при этом не ходим — только читаем базу."""
     methods = await db.execute(select(DeliveryMethod))
@@ -226,11 +447,11 @@ async def collect_pages(db: AsyncSession) -> dict[str, list[dict]]:
     return build_pages(list(result.scalars()), delivery_labels, products)
 
 
-def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int]:
+def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
     """Синхронная часть: gspread блокирует поток, поэтому её зовут в to_thread.
 
     Возвращает (сколько листов прошли, добавлено строк, обновлено строк,
-    перенесено строк в «Выполненные»).
+    перенесено строк в «Выполненные», перенесено строк в «Манибэк»).
     """
     sheet = GoogleSheet(
         settings.google_sheets_key_file,
@@ -247,6 +468,11 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int]:
         sheet.apply_columns(plan)
         print(f"[sheets] столбцы переставлены под новый порядок на листах: {', '.join(plan.moves)}")
 
+    # Возвраты: отмеченные «манибэк» строки едут в свой архив, с прочих страниц
+    # выгрузки они сняты (в том числе из «Выполненных» — возврат важнее вручения).
+    ours = [*plan.in_order, *plan.moves]  # листы с нашими столбцами
+    refund_rows, refund_sources, refund_keys = _route_refunds(sheet, pages, ours)
+
     # Полученные заказы переезжают в архив. Искать их строки — на листах их
     # товаров и на «Мультизаказе» (оттуда — если на листе товара строки не нашлось).
     done_rows = pages.get(DONE_TITLE, [])
@@ -254,15 +480,26 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int]:
     if done_rows and sheet.exists(MULTI_ORDER_TITLE):
         sources.append(MULTI_ORDER_TITLE)
 
-    # Архив — первым: строка сначала появляется там и только потом исчезает с листа
+    # Архивы — первыми: строка сначала появляется там и только потом исчезает с листа
     # товара. Сорвётся запись на середине — строка окажется в двух местах (следующая
-    # выгрузка уберёт лишнюю), но не пропадёт. Листы, откуда что-то уехало, проходим,
+    # выгрузка уберёт лишнюю), но не пропадёт. «Манибэк» — раньше «Выполненных»:
+    # из них он тоже может забрать строку. Листы, откуда что-то уехало, проходим,
     # даже если своих заказов у них не осталось, — чтобы убрать переехавшее.
-    titles = ([DONE_TITLE] if done_rows else []) + sorted((set(pages) - {DONE_TITLE}) | set(sources))
+    archives = [REFUND_TITLE] if refund_rows else []
+    if done_rows or DONE_TITLE in refund_sources:
+        archives.append(DONE_TITLE)
+    rest = (set(pages) | set(sources) | set(refund_sources)) - {DONE_TITLE, REFUND_TITLE}
+    titles = archives + sorted(rest)
 
-    added = updated = moved = 0
+    added = updated = moved = refunded = 0
     for i, title in enumerate(titles):
-        if title == DONE_TITLE:
+        if title == REFUND_TITLE:
+            result = sheet.sync_orders(
+                title, refund_rows, None,
+                carry_from=refund_sources, carry_keys=refund_keys, archive=True, new_status=REFUND_STATUS,
+            )
+            refunded = result[2]
+        elif title == DONE_TITLE:
             result = sheet.sync_orders(
                 title, done_rows, None,
                 carry_from=sources, archive=True, new_status=DONE_NEW_STATUS,
@@ -281,13 +518,25 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int]:
         if title == DONE_TITLE:
             moved = result[2]
         # пауза между листами: Sheets API считает запросы, а не строки
-        if i + 1 < len(titles):
-            time.sleep(settings.sheets_request_delay_seconds)
-    return len(titles), added, updated, moved
+        time.sleep(settings.sheets_request_delay_seconds)
+
+    # Сводка — последней: она считает то, что только что легло на листы товаров,
+    # вместе с отметками владельца. Сводный лист и архивы — не позиции.
+    rows_by_title = {
+        title: [dict(zip(GoogleSheet.HEADERS, row)) for row in sheet.synced.get(title, [])]
+        for title in titles
+        if title not in (DONE_TITLE, REFUND_TITLE, MULTI_ORDER_TITLE)
+    }
+    table, formats = build_stats(rows_by_title, datetime.now(ZoneInfo(REPORT_TZ)))
+    sheet.write_table(STATS_TITLE, table, formats)
+    return len(titles), added, updated, moved, refunded
 
 
-async def export_all() -> tuple[int, int, int, int]:
-    """Полная синхронизация. Возвращает (листов, добавлено, обновлено, в архив)."""
+async def export_all() -> tuple[int, int, int, int, int]:
+    """Полная синхронизация.
+
+    Возвращает (листов, добавлено, обновлено, в «Выполненные», в «Манибэк»).
+    """
     problem = configuration_problem()
     if problem is not None:
         raise SheetsNotConfigured(problem)
@@ -296,7 +545,7 @@ async def export_all() -> tuple[int, int, int, int]:
         pages = await collect_pages(db)
 
     if not pages:
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
 
     # Потолок на весь поход в Google. Сам поток отменить нельзя — asyncio.to_thread
     # этого не умеет, — но управление вернётся, задача закроется с ошибкой,
@@ -337,7 +586,7 @@ async def run_pending_job() -> bool:
         print(f"[sheets] задача #{job.id}: начали выгрузку")
         started = time.monotonic()
         try:
-            pages, added, updated, moved = await export_all()
+            pages, added, updated, moved, refunded = await export_all()
         except asyncio.CancelledError:
             # Остановка контейнера на середине: возвращаем задачу в очередь,
             # чтобы после перезапуска её доделали, а не потеряли
@@ -355,6 +604,8 @@ async def run_pending_job() -> bool:
             job.message = f"листов {pages}, новых заказов {added}, обновлено {updated}"
             if moved:
                 job.message += f", в «{DONE_TITLE}» перенесено {moved}"
+            if refunded:
+                job.message += f", в «{REFUND_TITLE}» перенесено {refunded}"
             # время в лог: по нему видно, когда выгрузка начнёт подбираться к потолку
             print(f"[sheets] задача #{job.id}: {job.message} (за {time.monotonic() - started:.0f} с)")
 
