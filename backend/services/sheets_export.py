@@ -104,6 +104,15 @@ STATS_HEADERS = [
 ]
 MONEY_FORMAT = {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}
 
+# Суммы сводки — по себестоимости вещи (Product.cost_price): сколько стоит заказать
+# отшив, а не сколько заплатили покупатели. Где себестоимость не вписана, берём то,
+# что заплатил покупатель («Заплачено»), а позицию помечаем звёздочкой.
+# Себестоимость едет от базы до сводки в строке выгрузки под этим служебным полем
+# и в таблицу не пишется: по ней видна наценка (см. Product.cost_price).
+COST_FIELD = "_себестоимость_шт"
+NO_COST_MARK = " *"
+NO_COST_NOTE = "* себестоимость не указана — суммы по цене покупателю"
+
 
 class SheetsNotConfigured(Exception):
     pass
@@ -224,6 +233,8 @@ def build_pages(
                 "Итог": order.total,
                 "Дата заказа": _order_date(order),
                 "Способ доставки": delivery_labels.get(order.delivery_method, order.delivery_method),
+                # не столбец листа: для сводки Stats, выгрузка снимает его до записи
+                COST_FIELD: product.cost_price if product else None,
             }
             if done:
                 pages[DONE_TITLE].append(row)
@@ -389,11 +400,14 @@ def build_stats(
 ) -> tuple[list[list], list[list[dict | None]]]:
     """Таблица сводки и её оформление: строка на позицию, внизу — итого.
 
-    Штуки считаются по ячейке размера («M × 2» — две), суммы — по «Заплачено»
-    этой строки. Позиции без заказов в работе в сводку не попадают.
+    Штуки считаются по ячейке размера («M × 2» — две). Суммы — по себестоимости:
+    себестоимость штуки (COST_FIELD строки) × штуки; где её нет — «Заплачено»
+    этой строки, и позиция получает звёздочку. Позиции без заказов в работе
+    в сводку не попадают.
     """
     table: list[list] = [list(STATS_HEADERS)]
     totals = [0] * 7  # пять столбцов штук и два — рублей
+    any_without_cost = False
     for title in sorted(rows_by_title, key=str.casefold):
         rows = rows_by_title[title]
         if not rows:
@@ -401,28 +415,37 @@ def build_stats(
         pieces = dict.fromkeys((*STATS_KINDS, STATS_OTHER), 0)
         rubles = dict.fromkeys(("Не пошито", "Заказано"), 0)
         to_order: dict[tuple[str, str], int] = defaultdict(int)
+        without_cost = False
         for row in rows:
             kind = status_kind(row.get("Status"))
             count = _pieces(row.get("Размер"))
             pieces[kind] += count
             if kind in rubles:
-                rubles[kind] += _rubles(row.get("Заплачено"))
+                unit_cost = row.get(COST_FIELD)
+                if unit_cost is None:
+                    rubles[kind] += _rubles(row.get("Заплачено"))
+                    without_cost = True
+                else:
+                    rubles[kind] += unit_cost * count
             if kind == "Не пошито":
                 color = str(row.get("Цвет") or "").strip()
                 to_order[(color, size_group(row.get("Размер")))] += count
         numbers = [*(pieces[k] for k in (*STATS_KINDS, STATS_OTHER)), rubles["Не пошито"], rubles["Заказано"]]
         totals = [t + n for t, n in zip(totals, numbers)]
-        table.append([title, *numbers, _sizes_text(to_order)])
+        table.append([title + (NO_COST_MARK if without_cost else ""), *numbers, _sizes_text(to_order)])
+        any_without_cost |= without_cost
+    total_line = len(table)
     table.append(["Итого", *totals, ""])
     table.append([])
     table.append([f"Обновлено {updated_at:%d.%m.%Y %H:%M} (МСК)"])
+    if any_without_cost:
+        table.append([NO_COST_NOTE])
 
     bold = {"textFormat": {"bold": True}}
     money_cols = (6, 7)
     formats: list[list[dict | None]] = [[HEADER_FORMAT] * len(STATS_HEADERS)]
-    for line in table[1:-3]:
+    for line in table[1:total_line]:
         formats.append([MONEY_FORMAT if c in money_cols else None for c in range(len(line))])
-    total_line = len(table) - 3
     formats.append([{**bold, **(MONEY_FORMAT if c in money_cols else {})} for c in range(len(table[total_line]))])
     return table, formats
 
@@ -447,6 +470,20 @@ async def collect_pages(db: AsyncSession) -> dict[str, list[dict]]:
     return build_pages(list(result.scalars()), delivery_labels, products)
 
 
+def _take_costs(sheet: GoogleSheet, pages: dict[str, list[dict]]) -> dict[tuple[str, ...], int | None]:
+    """Снимает со строк выгрузки себестоимость штуки: {ключ строки: себестоимость}.
+
+    Одна и та же строка может лежать на двух страницах (лист товара и
+    «Мультизаказ» держат один и тот же dict) — со второй снимать уже нечего.
+    """
+    costs: dict[tuple[str, ...], int | None] = {}
+    for rows in pages.values():
+        for row in rows:
+            if COST_FIELD in row:
+                costs[sheet.key_of(row)] = row.pop(COST_FIELD)
+    return costs
+
+
 def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
     """Синхронная часть: gspread блокирует поток, поэтому её зовут в to_thread.
 
@@ -458,6 +495,10 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
         settings.google_sheets_id,
         timeout=settings.sheets_request_timeout_seconds,
     )
+
+    # Себестоимость — не столбец листа: снимаем её со строк до всякой сверки
+    # и записи (GoogleSheet отверг бы незнакомое поле), а сводке отдаём по ключу строки
+    costs = _take_costs(sheet, pages)
 
     # Порядок столбцов задаёт код, а листы из прошлых выгрузок размечены так, как
     # было тогда. Если порядок поменяли, сначала перекладываем столбцы на всех
@@ -522,11 +563,14 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
 
     # Сводка — последней: она считает то, что только что легло на листы товаров,
     # вместе с отметками владельца. Сводный лист и архивы — не позиции.
-    rows_by_title = {
-        title: [dict(zip(GoogleSheet.HEADERS, row)) for row in sheet.synced.get(title, [])]
-        for title in titles
-        if title not in (DONE_TITLE, REFUND_TITLE, MULTI_ORDER_TITLE)
-    }
+    rows_by_title = {}
+    for title in titles:
+        if title in (DONE_TITLE, REFUND_TITLE, MULTI_ORDER_TITLE):
+            continue
+        rows = [dict(zip(GoogleSheet.HEADERS, row)) for row in sheet.synced.get(title, [])]
+        for row in rows:
+            row[COST_FIELD] = costs.get(sheet.key_of(row))
+        rows_by_title[title] = rows
     table, formats = build_stats(rows_by_title, datetime.now(ZoneInfo(REPORT_TZ)))
     sheet.write_table(STATS_TITLE, table, formats)
     return len(titles), added, updated, moved, refunded
