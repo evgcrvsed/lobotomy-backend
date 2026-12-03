@@ -5,9 +5,14 @@
 ведёт отметку «Не пошито / Пошито».
 
 Отсюда главное правило: выгрузка не переписывает лист вслепую, а сверяется
-с ним. Отметка о пошиве (Status) переезжает к своей строке по ключу и никогда
-не затирается; строки, которых в выгрузке уже нет, не удаляются, а сдвигаются
-вниз. Отметок «выгружено» в базе нет: что уже в таблице, знает сама таблица.
+с ним. Отметка о пошиве (Status) и цвета, которыми владелец красит заказы,
+переезжают к своей строке по ключу и никогда не затираются; строки, которых
+в выгрузке уже нет, не удаляются, а сдвигаются вниз. Отметок «выгружено»
+в базе нет: что уже в таблице, знает сама таблица.
+
+Единственное, что уходит с листа товара, — заказ, который покупатель получил:
+его строки вместе с отметками и цветами переезжают на лист «Выполненные»
+(DONE_TITLE). Сначала они появляются там и только потом исчезают с листа товара.
 Поэтому кнопку можно жать сколько угодно, и заказ от этого не задвоится.
 
 Строки на листе товара идут по размеру, и между размерами лежит пустая строка:
@@ -47,6 +52,18 @@ EXPORTED_STATUSES = ("paid", "shipped", "ready", "delivered")
 # уходит не одна вещь и посылку надо собрать из нескольких партий.
 MULTI_ORDER_TITLE = "Мультизаказ"
 MULTI_ORDER_MIN = 2  # с какого числа разных товаров заказ считается сборным
+
+# Архив: заказы, которые покупатель уже получил. Им не место на листах товаров —
+# там только то, что ещё в работе, — поэтому их строки уезжают сюда целиком,
+# вместе с отметкой владельца и цветами (вырезали с листа товара — вставили здесь).
+# «Получил» — это delivered: его ставит синхронизация СДЭК, когда посылку вручили
+# или забрали из постамата. У заказов Почтой России и в СНГ этот статус сам
+# не появляется, так что они остаются на листах товаров.
+DONE_TITLE = "Выполненные"
+DONE_STATUSES = ("delivered",)
+# Status строки, которая попала в архив, ни разу не побывав на листе товара
+# (заказ доехал между двумя выгрузками): владелец её не вёл — и мы не выдумываем
+DONE_NEW_STATUS = ""
 
 
 class SheetsNotConfigured(Exception):
@@ -127,9 +144,14 @@ def build_pages(
 
     Заказ, в котором больше одного товара, дополнительно попадает целиком
     на сводный лист «Мультизаказ» — см. MULTI_ORDER_TITLE.
+
+    Заказ, который покупатель уже получил, идёт не на листы товаров и не на
+    «Мультизаказ», а только в архив «Выполненные» — см. DONE_TITLE. Каждая его
+    позиция — одной строкой, как на листе товара.
     """
     pages: dict[str, list[dict]] = defaultdict(list)
     for order in orders:
+        done = order.status in DONE_STATUSES
         # Ключ — товар и размер. Товар, а не одно название: у разных товаров имя
         # может совпасть. product_id пуст у позиций, чей товар успели удалить, —
         # такие сводим по имени, цвет и вес для них взять всё равно неоткуда.
@@ -145,23 +167,28 @@ def build_pages(
         for (product_id, name, size), items in by_line.items():
             product = products.get(product_id)
             qty = sum(i.qty for i in items)
+            # Поля — в том же порядке, что столбцы на листе (GoogleSheet.HEADERS),
+            # хотя на раскладку порядок ключей не влияет: столбец ищется по имени
             row = {
                 "Order ID": order.number,
-                "Дата заказа": _order_date(order),
+                "Трек отправки": order.tracking_number or "",
+                "ФИО": order.full_name or "",
+                "Адрес доставки": _address(order),
+                "Телефон": order.phone or "",
+                "Почта": order.email,
                 "Товар": name,
                 "Цвет": (product.color or "") if product else "",
-                "Вес": (product.weight or "") if product else "",
                 "Размер": _size_cell(size, qty),
+                "Вес": (product.weight or "") if product else "",
                 "Заплачено": sum(i.price * i.qty for i in items),
                 "Стоимость доставки": order.delivery_price,
                 "Итог": order.total,
-                "ФИО": order.full_name or "",
-                "Телефон": order.phone or "",
-                "Почта": order.email,
-                "Адрес доставки": _address(order),
+                "Дата заказа": _order_date(order),
                 "Способ доставки": delivery_labels.get(order.delivery_method, order.delivery_method),
-                "Трек отправки": order.tracking_number or "",
             }
+            if done:
+                pages[DONE_TITLE].append(row)
+                continue
             # На лист товара идёт только его позиция — иначе по листу «Футболка»
             # нельзя было бы посчитать, сколько футболок шить.
             pages[sheet_title(name)].append(row)
@@ -170,8 +197,8 @@ def build_pages(
                 pages[MULTI_ORDER_TITLE].append(row)
 
     for title, rows in pages.items():
-        if title == MULTI_ORDER_TITLE:
-            # сводный лист читают по заказам — держим позиции одного рядом
+        if title in (MULTI_ORDER_TITLE, DONE_TITLE):
+            # сводный лист и архив читают по заказам — держим позиции одного рядом
             rows.sort(key=lambda r: (r["Дата заказа"], r["Order ID"], r["Товар"], r["Цвет"]))
         else:
             # лист товара читают по размерам: сначала все S, потом все M...
@@ -199,33 +226,68 @@ async def collect_pages(db: AsyncSession) -> dict[str, list[dict]]:
     return build_pages(list(result.scalars()), delivery_labels, products)
 
 
-def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int]:
+def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int]:
     """Синхронная часть: gspread блокирует поток, поэтому её зовут в to_thread.
 
-    Возвращает (сколько листов прошли, добавлено строк, обновлено строк).
+    Возвращает (сколько листов прошли, добавлено строк, обновлено строк,
+    перенесено строк в «Выполненные»).
     """
     sheet = GoogleSheet(
         settings.google_sheets_key_file,
         settings.google_sheets_id,
         timeout=settings.sheets_request_timeout_seconds,
     )
-    added = updated = 0
-    titles = sorted(pages)
+
+    # Порядок столбцов задаёт код, а листы из прошлых выгрузок размечены так, как
+    # было тогда. Если порядок поменяли, сначала перекладываем столбцы на всех
+    # листах разом — до первой записи, иначе строки сверялись бы не с теми ячейками.
+    # Когда всё уже на месте, это два чтения и ни одной записи.
+    plan = sheet.plan_columns()
+    if plan.moves:
+        sheet.apply_columns(plan)
+        print(f"[sheets] столбцы переставлены под новый порядок на листах: {', '.join(plan.moves)}")
+
+    # Полученные заказы переезжают в архив. Искать их строки — на листах их
+    # товаров и на «Мультизаказе» (оттуда — если на листе товара строки не нашлось).
+    done_rows = pages.get(DONE_TITLE, [])
+    sources = [t for t in sorted({sheet_title(r["Товар"]) for r in done_rows}) if sheet.exists(t)]
+    if done_rows and sheet.exists(MULTI_ORDER_TITLE):
+        sources.append(MULTI_ORDER_TITLE)
+
+    # Архив — первым: строка сначала появляется там и только потом исчезает с листа
+    # товара. Сорвётся запись на середине — строка окажется в двух местах (следующая
+    # выгрузка уберёт лишнюю), но не пропадёт. Листы, откуда что-то уехало, проходим,
+    # даже если своих заказов у них не осталось, — чтобы убрать переехавшее.
+    titles = ([DONE_TITLE] if done_rows else []) + sorted((set(pages) - {DONE_TITLE}) | set(sources))
+
+    added = updated = moved = 0
     for i, title in enumerate(titles):
-        # чем отделять группы пустой строкой: на листе товара это размер,
-        # на сводном — заказ (его позиции должны стоять вместе)
-        group_header = "Order ID" if title == MULTI_ORDER_TITLE else "Размер"
-        page_added, page_updated = sheet.sync_orders(title, pages[title], group_header)
-        added += page_added
-        updated += page_updated
+        if title == DONE_TITLE:
+            result = sheet.sync_orders(
+                title, done_rows, None,
+                carry_from=sources, archive=True, new_status=DONE_NEW_STATUS,
+            )
+        else:
+            # чем отделять группы пустой строкой: на листе товара это размер,
+            # на сводном — заказ (его позиции должны стоять вместе).
+            # Из архива строка может вернуться, если заказу сняли «получен»
+            # (стёрли трек), — тогда со своими отметками, а не «Не пошито».
+            group_header = "Order ID" if title == MULTI_ORDER_TITLE else "Размер"
+            result = sheet.sync_orders(title, pages.get(title, []), group_header, carry_from=[DONE_TITLE])
+            if result[2]:
+                print(f"[sheets] «{title}»: вернулось из «{DONE_TITLE}» строк: {result[2]}")
+        added += result[0]
+        updated += result[1]
+        if title == DONE_TITLE:
+            moved = result[2]
         # пауза между листами: Sheets API считает запросы, а не строки
         if i + 1 < len(titles):
             time.sleep(settings.sheets_request_delay_seconds)
-    return len(titles), added, updated
+    return len(titles), added, updated, moved
 
 
-async def export_all() -> tuple[int, int, int]:
-    """Полная синхронизация. Возвращает (листов, добавлено, обновлено)."""
+async def export_all() -> tuple[int, int, int, int]:
+    """Полная синхронизация. Возвращает (листов, добавлено, обновлено, в архив)."""
     problem = configuration_problem()
     if problem is not None:
         raise SheetsNotConfigured(problem)
@@ -234,7 +296,7 @@ async def export_all() -> tuple[int, int, int]:
         pages = await collect_pages(db)
 
     if not pages:
-        return 0, 0, 0
+        return 0, 0, 0, 0
 
     # Потолок на весь поход в Google. Сам поток отменить нельзя — asyncio.to_thread
     # этого не умеет, — но управление вернётся, задача закроется с ошибкой,
@@ -275,7 +337,7 @@ async def run_pending_job() -> bool:
         print(f"[sheets] задача #{job.id}: начали выгрузку")
         started = time.monotonic()
         try:
-            pages, added, updated = await export_all()
+            pages, added, updated, moved = await export_all()
         except asyncio.CancelledError:
             # Остановка контейнера на середине: возвращаем задачу в очередь,
             # чтобы после перезапуска её доделали, а не потеряли
@@ -291,6 +353,8 @@ async def run_pending_job() -> bool:
             job.status = "done"
             job.rows_added = added
             job.message = f"листов {pages}, новых заказов {added}, обновлено {updated}"
+            if moved:
+                job.message += f", в «{DONE_TITLE}» перенесено {moved}"
             # время в лог: по нему видно, когда выгрузка начнёт подбираться к потолку
             print(f"[sheets] задача #{job.id}: {job.message} (за {time.monotonic() - started:.0f} с)")
 

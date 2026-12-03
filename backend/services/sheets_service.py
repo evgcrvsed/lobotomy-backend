@@ -10,23 +10,31 @@
 
 Что при этом не теряется:
   * отметка о пошиве (Status) — она переносится к строке по её ключу;
+  * заливка ячеек строки (владелец красит отправленные заказы) — она тоже едет
+    вместе со строкой, а не остаётся на прежнем месте листа (ROW_FORMAT_FIELDS);
   * строки, которых в выгрузке больше нет (отменённый заказ, ручная запись), —
     они уезжают в конец листа, а не удаляются.
 
 Отметок «выгружено» в базе для этого не нужно: что уже в таблице, знает сама
 таблица — по ключу строки (KEY_HEADERS).
 
+Порядок столбцов задаёт код (GoogleSheet.HEADERS), а читается лист по номеру
+столбца. Поэтому, если порядок в коде поменяли, листы из прошлых выгрузок
+сначала перекладываются под новый (plan_columns / apply_columns), и только
+потом с ними сверяются строки.
+
 gspread работает синхронно (внутри requests), поэтому вызывать его из async-кода
 напрямую нельзя — см. asyncio.to_thread в sheets_export.py.
 """
 
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import gspread
 from google.oauth2.service_account import Credentials
 from gspread.exceptions import WorksheetNotFound
-from gspread.utils import rowcol_to_a1
+from gspread.utils import absolute_range_name, rowcol_to_a1
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 
@@ -43,11 +51,38 @@ NEW_SHEET_ROWS = 100
 # Первая строка на каждом листе — шапка
 HEADER_ROWS = 1
 
+# Шапки всех листов читаем одним запросом, но не безразмерным: диапазоны уходят
+# в адрес GET-запроса, и на сотне листов он упёрся бы в предел длины URL
+HEADER_READ_BATCH = 40
+
 # Значения пишем как есть, без разбора «как при ручном вводе» (USER_ENTERED).
 # С разбором телефон «+7 999 123-45-67» Google принимает за формулу и кладёт
 # в ячейку #ERROR!, а имя или адрес, начинающийся с «=», стал бы живой формулой
 # в чужой таблице. Числа при этом остаются числами: мы их числами и передаём.
+# Тело листа пишется через updateCells, там то же правило держит _cell_data.
 VALUE_INPUT = "RAW"
+
+# Что из оформления ячеек едет вместе со строкой, когда выгрузка перекладывает
+# лист: цвета — заливка и цвет текста — во всех столбцах строки. Владелец красит
+# заказы (сейчас — зелёным «Трек отправки» у отправленных), и раньше при
+# перекладке цвет оставался на месте, а заказы под ним менялись: добавился заказ —
+# и зелёным оказывался соседний. Теперь цвета — часть строки, как Status.
+# Шрифт, выравнивание, формат чисел сюда не входят: их ставят на весь столбец,
+# и новые строки должны выглядеть как соседние, а не получать оформление по умолчанию.
+# Пути — внутри CellData.userEnteredFormat, через точку.
+ROW_FORMAT_FIELDS = (
+    "backgroundColor",
+    "backgroundColorStyle",
+    "textFormat.foregroundColor",
+    "textFormat.foregroundColorStyle",
+)
+# Маска записи тела листа: значение и цвета. Чего нет в маске (шрифт,
+# выравнивание, примечания, проверки данных), запись не трогает вовсе.
+BODY_FIELDS = ",".join(["userEnteredValue"] + [f"userEnteredFormat.{p}" for p in ROW_FORMAT_FIELDS])
+
+# Строка листа, какой её прочитали: (номер строки, значения, цвета ячеек).
+# Цвета — по ячейке на столбец, None там, где везти нечего.
+SheetRow = tuple[int, list[str], list[dict | None]]
 
 # Порядок размеров на листе. Магазин пользуется двумя шкалами — буквенной
 # и Mini/Medium/Big; у одного товара в ходу одна из них, так что то, что
@@ -115,6 +150,53 @@ def _as_text(value) -> str:
     return "" if value is None else str(value).strip()
 
 
+def _row_format(cell: dict) -> dict | None:
+    """Та часть оформления ячейки (из ответа includeGridData), что едет со строкой.
+
+    Вложенность сохраняем как есть: {"textFormat": {"foregroundColor": …}} —
+    в таком же виде updateCells принимает её обратно.
+    """
+    fmt = cell.get("userEnteredFormat") or {}
+    carried: dict = {}
+    for path in ROW_FORMAT_FIELDS:
+        *parents, leaf = path.split(".")
+        source = fmt
+        for name in parents:
+            source = source.get(name) or {}
+        if leaf in source:
+            target = carried
+            for name in parents:
+                target = target.setdefault(name, {})
+            target[leaf] = source[leaf]
+    return carried or None
+
+
+def _cell_data(value, fmt: dict | None) -> dict:
+    """Ячейка для updateCells.
+
+    Значение — по тем же правилам, что VALUE_INPUT = RAW: строка остаётся строкой
+    (телефон не станет формулой, «=…» в имени — тоже), число — числом. Пустое
+    значение и пустое оформление просто не передаём: поля перечислены в маске
+    запроса, и отсутствие значения там означает «очистить».
+    """
+    cell: dict = {}
+    if isinstance(value, bool):
+        cell["userEnteredValue"] = {"boolValue": value}
+    elif isinstance(value, (int, float)):
+        cell["userEnteredValue"] = {"numberValue": value}
+    elif value is not None and str(value) != "":
+        cell["userEnteredValue"] = {"stringValue": str(value)}
+    if fmt:
+        cell["userEnteredFormat"] = fmt
+    return cell
+
+
+def _is_grid(ws: gspread.Worksheet) -> bool:
+    """Обычный лист с ячейками. Лист-диаграмму (OBJECT) читать как таблицу нельзя —
+    Google отверг бы весь запрос шапок. Публичного свойства у gspread для этого нет."""
+    return ws._properties.get("sheetType", "GRID") == "GRID"
+
+
 def size_group(cell) -> str:
     """Размер без количества: «M × 3» → «M».
 
@@ -136,13 +218,69 @@ def size_sort_key(cell) -> tuple[int, str]:
     return (RANK_UNKNOWN, normalized)
 
 
+class SheetLayoutError(Exception):
+    """Столбцы на листе не те, что ждёт выгрузка, — писать в такой лист нельзя."""
+
+
+@dataclass
+class ColumnsPlan:
+    """Что сделать со столбцами, чтобы на всех листах они шли как в HEADERS."""
+
+    # листы, где порядок уже правильный
+    in_order: list[str] = field(default_factory=list)
+    # лист -> запросы moveDimension, которые его переставят
+    moves: dict[str, list[dict]] = field(default_factory=dict)
+    # лист -> его шапка: пустой лист или не наш набор столбцов — такие не трогаем
+    foreign: dict[str, list[str]] = field(default_factory=dict)
+
+
+def column_moves(sheet_id: int, current: list[str], target: list[str]) -> list[dict]:
+    """Запросы moveDimension, которые переставят столбцы из порядка current в target.
+
+    Двигаем именно столбцы, а не переписываем значения: со столбцом переезжает
+    всё, что в нём есть, — отметки владельца в Status, ширина, форматирование.
+    Это то же самое, что перетащить столбец мышкой.
+
+    Ставим столбцы на место по одному слева направо. На шаге i всё левее уже
+    стоит как надо, поэтому нужный столбец всегда правее и едет только влево.
+    Это не случайность: destinationIndex у moveDimension считается по сетке
+    до того, как столбец вынули, и при сдвиге вправо столбец оказался бы на
+    одну позицию левее указанной. При сдвиге влево такой поправки нет.
+    """
+    order = list(current)
+    requests = []
+    for i, header in enumerate(target):
+        j = order.index(header)
+        if j == i:
+            continue
+        requests.append({
+            "moveDimension": {
+                "source": {
+                    "sheetId": sheet_id,
+                    "dimension": "COLUMNS",
+                    "startIndex": j,
+                    "endIndex": j + 1,
+                },
+                "destinationIndex": i,
+            }
+        })
+        order.insert(i, order.pop(j))
+    return requests
+
+
 class GoogleSheet:
+    # Столбцы на листе идут ровно в этом порядке. Переставлять их здесь можно:
+    # листы из прошлых выгрузок выгрузка сама переложит под новый порядок
+    # (plan_columns / apply_columns) — вместе с данными и отметками владельца.
+    # Добавить или переименовать столбец так нельзя: перекладка только
+    # переставляет, а лист с незнакомой шапкой выгрузка трогать откажется
+    # (_check_header) — для этого листы придётся поправить руками.
     HEADERS = [
-        "Order ID", "Status", "Дата заказа",
+        "Order ID", "Трек отправки", "Status",
+        "ФИО", "Адрес доставки", "Телефон", "Почта",
         "Товар", "Цвет", "Размер", "Вес",
         "Заплачено", "Стоимость доставки", "Итог",
-        "ФИО", "Телефон", "Почта",
-        "Адрес доставки", "Способ доставки", "Трек отправки",
+        "Дата заказа", "Способ доставки",
     ]
 
     # Чем строка опознаётся при повторной выгрузке.
@@ -187,16 +325,38 @@ class GoogleSheet:
             _apply_timeout(client, timeout)
         self.sh = client.open_by_key(spreadsheet_id)
         self._ws_cache: dict[str, gspread.Worksheet] = {}
-        # Содержимое листов: {лист: {ключ строки: (номер строки, значения)}}.
+        # Содержимое листов: {лист: {ключ строки: (номер строки, значения, цвета)}}.
         # Читаем лист один раз за проход — не ради скорости, а ради лимитов
         # Sheets API: проверять каждый заказ отдельным запросом нельзя, на сотне
         # заказов это упёрлось бы в 429 («60 запросов в минуту»).
-        self._index_cache: dict[str, dict[tuple[str, ...], tuple[int, list[str]]]] = {}
+        self._index_cache: dict[str, dict[tuple[str, ...], SheetRow]] = {}
         # Сколько строк занимало тело листа до нашей записи: хвост от прошлого
         # прохода надо затереть, иначе после сортировки останутся объедки
         self._body_len: dict[str, int] = {}
+        # Список листов таблицы уже запрошен (см. _list_sheets / exists)
+        self._listed = False
+        # Переезды строк между листами за этот проход (см. sync_orders):
+        # лист -> ключи строк, которые с него забрал архив,
+        self._moved_out: dict[str, set[tuple[str, ...]]] = defaultdict(set)
+        # и ключи всех строк, что лежат теперь в архиве
+        self._archived: set[tuple[str, ...]] = set()
 
     # ---------- листы ----------
+
+    def _list_sheets(self) -> list[gspread.Worksheet]:
+        """Все обычные листы таблицы одним запросом; заодно наполняет кэш ws()."""
+        worksheets = [w for w in self.sh.worksheets() if _is_grid(w)]
+        for w in worksheets:
+            # список листов уже на руках — ws() не придётся спрашивать о каждом
+            self._ws_cache.setdefault(w.title, w)
+        self._listed = True
+        return worksheets
+
+    def exists(self, title: str) -> bool:
+        """Есть ли такой лист. В отличие от ws(), не создаёт его."""
+        if not self._listed:
+            self._list_sheets()
+        return title in self._ws_cache
 
     def ws(self, title: str) -> gspread.Worksheet:
         if title not in self._ws_cache:
@@ -228,23 +388,126 @@ class GoogleSheet:
         if ws.row_count < rows:
             ws.add_rows(rows - ws.row_count)
 
-    def index(self, title: str) -> dict[tuple[str, ...], tuple[int, list[str]]]:
-        """Что на листе уже есть: ключ строки -> (номер строки, её значения).
+    # ---------- порядок столбцов ----------
+
+    def plan_columns(self) -> ColumnsPlan:
+        """Смотрит шапки всех листов таблицы и решает, какие переставить.
+
+        Все листы, а не только те, что пойдут в выгрузку: лист товара, по которому
+        сейчас нет оплаченных заказов, тоже должен выглядеть как остальные.
+        Трогаем только листы, где стоят те же самые столбцы, но в другом порядке;
+        пустой лист и лист с другим набором столбцов остаются как есть.
+
+        Запросов два на всю таблицу (при сотнях листов — чуть больше):
+        список листов и шапки всех листов разом.
+        """
+        worksheets = self._list_sheets()
+        ranges = [absolute_range_name(w.title, "1:1") for w in worksheets]
+        heads: list[dict] = []
+        for start in range(0, len(ranges), HEADER_READ_BATCH):
+            batch = ranges[start:start + HEADER_READ_BATCH]
+            heads += self.sh.values_batch_get(batch)["valueRanges"]
+
+        plan = ColumnsPlan()
+        for w, head in zip(worksheets, heads, strict=True):
+            first_row = (head.get("values") or [[]])[0]
+            header = [_as_text(c) for c in first_row[:len(self.HEADERS)]]
+            if header == self.HEADERS:
+                plan.in_order.append(w.title)
+            elif sorted(header) == sorted(self.HEADERS):
+                plan.moves[w.title] = column_moves(w.id, header, self.HEADERS)
+            else:
+                plan.foreign[w.title] = header
+        return plan
+
+    def apply_columns(self, plan: ColumnsPlan) -> None:
+        """Переставляет столбцы по плану — одним запросом на всю таблицу.
+
+        batchUpdate у Google атомарный: если хоть один запрос в пачке не прошёл,
+        не применяется ни один. Половины листов в новом порядке и половины
+        в старом поэтому не бывает.
+        """
+        requests = [request for moves in plan.moves.values() for request in moves]
+        if not requests:
+            return
+        self.sh.batch_update({"requests": requests})
+        # слепки строк этих листов сняты при старом порядке столбцов
+        for title in plan.moves:
+            self._index_cache.pop(title, None)
+
+    def _check_header(self, title: str, header: list) -> None:
+        """Падает, если столбцы на листе идут не так, как в HEADERS.
+
+        Строки читаются и пишутся по номеру столбца. На листе с другой шапкой
+        выгрузка вписала бы трек в Status и потеряла бы отметки владельца —
+        лучше отказаться громко. Перестановку тех же столбцов к этому моменту
+        уже исправил apply_columns, сюда доходит то, что переставить нельзя.
+        """
+        found = [_as_text(c) for c in header[:len(self.HEADERS)]]
+        if found != self.HEADERS:
+            shown = ", ".join(h for h in found if h) or "пусто"
+            raise SheetLayoutError(
+                f"лист «{title}»: столбцы не те, что ждёт выгрузка, — лист не трогаем, "
+                f"чтобы не перепутать данные. Шапка на листе: {shown}"
+            )
+
+    def _read_sheet(self, ws: gspread.Worksheet) -> tuple[list[list[str]], list[list[dict | None]]]:
+        """Значения и цвета ячеек столбцов A:P — одним запросом.
+
+        Раньше читали только значения (get_all_values), и цвета при перекладке
+        оставались на месте. Отдельным запросом цвета не берём: Sheets API
+        считает запросы, и второе чтение на каждый лист съело бы запас до лимита.
+
+        Правее P не читаем: те столбцы не наши, выгрузка их и не пишет.
+        Строки — до последней, где есть значения, как отдаёт get_all_values;
+        каждая дополнена до ширины HEADERS (хвостовые пустые ячейки Google не шлёт).
+        """
+        width = len(self.HEADERS)
+        last_col = rowcol_to_a1(1, width).rstrip("0123456789")
+        carried = ",".join(f"userEnteredFormat/{p.replace('.', '/')}" for p in ROW_FORMAT_FIELDS)
+        meta = self.sh.fetch_sheet_metadata(params={
+            "ranges": absolute_range_name(ws.title, f"A:{last_col}"),
+            "includeGridData": "true",
+            "fields": f"sheets(data(rowData(values(formattedValue,{carried}))))",
+        })
+        grids = (meta.get("sheets") or [{}])[0].get("data") or [{}]
+
+        values: list[list[str]] = []
+        colors: list[list[dict | None]] = []
+        for row in grids[0].get("rowData", []):
+            cells = (row.get("values") or [])[:width]
+            cells = cells + [{}] * (width - len(cells))
+            values.append([c.get("formattedValue", "") for c in cells])
+            colors.append([_row_format(c) for c in cells])
+        while values and not any(values[-1]):
+            values.pop()
+            colors.pop()
+        return values, colors
+
+    def index(self, title: str) -> dict[tuple[str, ...], SheetRow]:
+        """Что на листе уже есть: ключ строки -> (номер строки, значения, цвета).
 
         Строки-разделители (пустые) сюда не попадают: у них нет номера заказа.
+        Заодно сверяет шапку — см. _check_header.
         """
         if title not in self._index_cache:
             ws = self.ws(title)
-            rows = ws.get_all_values()[HEADER_ROWS:]
+            values, colors = self._read_sheet(ws)
+            if values:
+                self._check_header(title, values[0])
+            else:
+                # Лист есть, но совсем пустой: например, прошлая выгрузка создала
+                # его и упала, не успев написать шапку. Оформляем как новый,
+                # а не отказываемся.
+                self._init_page(ws)
+            rows = values[HEADER_ROWS:]
             self._body_len[title] = len(rows)
-            index: dict[tuple[str, ...], tuple[int, list[str]]] = {}
+            index: dict[tuple[str, ...], SheetRow] = {}
             for offset, row in enumerate(rows):
-                # хвостовые пустые ячейки Google не присылает — дополняем сами
-                padded = list(row) + [""] * (len(self.HEADERS) - len(row))
-                key = self._key(padded)
+                key = self._key(row)
                 # дубль (например, строка, вписанная руками) — держимся первой
                 if key[0] and key not in index:
-                    index[key] = (offset + HEADER_ROWS + 1, padded)
+                    index[key] = (offset + HEADER_ROWS + 1, row, colors[offset + HEADER_ROWS])
             self._index_cache[title] = index
         return self._index_cache[title]
 
@@ -266,7 +529,7 @@ class GoogleSheet:
     def _match(
         self,
         prepared: list[tuple[tuple[str, ...], list]],
-        existing: dict[tuple[str, ...], tuple[int, list[str]]],
+        existing: dict[tuple[str, ...], SheetRow],
     ) -> tuple[dict[int, tuple[str, ...]], set[tuple[str, ...]]]:
         """Какая присланная строка какой строке листа соответствует.
 
@@ -304,8 +567,12 @@ class GoogleSheet:
 
         return matched, claimed
 
-    def _row_for(self, data: dict) -> tuple[tuple[str, ...], list]:
-        """Проверяет поля строки, раскладывает её по столбцам и считает ключ."""
+    def _row_for(self, data: dict, new_status: str | None = None) -> tuple[tuple[str, ...], list]:
+        """Проверяет поля строки, раскладывает её по столбцам и считает ключ.
+
+        new_status — Status, если строка окажется новой (по умолчанию NEW_ROW_STATUS);
+        у найденной на листе строки он всё равно заменится тем, что там стоит.
+        """
         unknown = set(data) - set(self.HEADERS)
         if unknown:
             raise KeyError(f"Неизвестные поля: {', '.join(sorted(unknown))}")
@@ -318,7 +585,8 @@ class GoogleSheet:
 
         row = [data.get(h, "") for h in self.HEADERS]
         status_col = self.HEADERS.index("Status")
-        row[status_col] = data.get("Status") or self.NEW_ROW_STATUS
+        default = self.NEW_ROW_STATUS if new_status is None else new_status
+        row[status_col] = data.get("Status") or default
         return self._key(row), row
 
     def _differs(self, current: list[str], desired: list) -> bool:
@@ -329,74 +597,132 @@ class GoogleSheet:
             if header not in self.MANUAL_HEADERS
         )
 
-    def _layout(self, ordered: list[list], extra: list[list], group_header: str) -> list[list]:
+    def _layout(
+        self,
+        ordered: list[tuple[list, list | None]],
+        extra: list[tuple[list, list | None]],
+        group_header: str | None,
+    ) -> list[tuple[list, list | None]]:
         """Тело листа: строки в присланном порядке, между группами — пустая строка.
+
+        Строка здесь — пара (значения, цвета ячеек): цвета едут вместе со строкой,
+        у пустой строки-разделителя их нет.
 
         Группа — это значение столбца group_header (для листа товара «Размер»,
         для сводного — номер заказа). Разделитель ставится там, где оно меняется.
+        None — без разделителей (архив «Выполненные»: строки идут подряд).
 
         Строки, которых в выгрузке больше нет, кладём в самый конец: удалять
         чужую работу выгрузка не должна, но и в отсортированной части им не место.
         """
         blank = [""] * len(self.HEADERS)
-        column = self.HEADERS.index(group_header)
+        column = self.HEADERS.index(group_header) if group_header else None
 
-        body: list[list] = []
+        body: list[tuple[list, list | None]] = []
         previous = None
-        for row in ordered:
-            group = size_group(row[column]) if group_header == "Размер" else _as_text(row[column])
-            if previous is not None and group != previous:
-                body.append(list(blank))
-            body.append(row)
-            previous = group
+        for row, colors in ordered:
+            if column is not None:
+                group = size_group(row[column]) if group_header == "Размер" else _as_text(row[column])
+                if previous is not None and group != previous:
+                    body.append((list(blank), None))
+                previous = group
+            body.append((row, colors))
 
         if extra:
             if body:
-                body.append(list(blank))
+                body.append((list(blank), None))
             body.extend(extra)
         return body
 
-    def _write_body(self, title: str, body: list[list]) -> None:
-        """Записывает тело листа одним запросом, затирая хвост прошлого прохода."""
+    def _write_body(self, title: str, body: list[tuple[list, list | None]]) -> None:
+        """Записывает тело листа одним запросом, затирая хвост прошлого прохода.
+
+        Значения и цвета — вместе, одним updateCells: в каждой ячейке ставится
+        цвет, приехавший со строкой, а где строке везти нечего (новый заказ,
+        разделитель, хвост) — цвет снимается. Прочее оформление (шрифт,
+        выравнивание) в маску BODY_FIELDS не входит, и запись его не трогает.
+        """
         ws = self.ws(title)
-        blank = [""] * len(self.HEADERS)
+        width = len(self.HEADERS)
         # добиваем пустыми строками до прежней длины — иначе после сортировки
-        # внизу останутся строки, которых в новом теле уже нет
+        # внизу останутся строки (и их цвета), которых в новом теле уже нет
         tail = max(0, self._body_len.get(title, 0) - len(body))
-        values = body + [list(blank) for _ in range(tail)]
-        if not values:
+        rows = body + [([""] * width, None) for _ in range(tail)]
+        if not rows:
             return
 
-        first = HEADER_ROWS + 1
-        last = HEADER_ROWS + len(values)
+        last = HEADER_ROWS + len(rows)
         self._ensure_grid(ws, last)
-        ws.update(
-            values=values,
-            range_name=f"A{first}:{rowcol_to_a1(last, len(self.HEADERS))}",
-            value_input_option=VALUE_INPUT,
-        )
+        self.sh.batch_update({"requests": [{
+            "updateCells": {
+                # индексы с нуля, конец не включается: строки 2..last, столбцы A..P
+                "range": {
+                    "sheetId": ws.id,
+                    "startRowIndex": HEADER_ROWS,
+                    "endRowIndex": last,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": width,
+                },
+                "rows": [
+                    {"values": [_cell_data(value, (colors or [None] * width)[col])
+                                for col, value in enumerate(values)]}
+                    for values, colors in rows
+                ],
+                "fields": BODY_FIELDS,
+            }
+        }]})
         # лист переложен — прежний слепок больше не описывает его
         self._index_cache.pop(title, None)
         self._body_len[title] = len(body)
 
-    def sync_orders(self, title: str, rows: list[dict], group_header: str = "Размер") -> tuple[int, int]:
-        """Перекладывает лист под присланные строки. Возвращает (добавлено, обновлено).
+    def sync_orders(
+        self,
+        title: str,
+        rows: list[dict],
+        group_header: str | None = "Размер",
+        *,
+        carry_from: list[str] | tuple[str, ...] = (),
+        archive: bool = False,
+        new_status: str | None = None,
+    ) -> tuple[int, int, int]:
+        """Перекладывает лист под присланные строки.
+
+        Возвращает (добавлено, обновлено, переехало с других листов).
 
         Порядок строк — тот, в каком они пришли (сортирует их sheets_export);
-        между сменой группы кладётся пустая строка. Отметка о пошиве переезжает
-        к своей строке по ключу, так что сортировка её не путает.
+        между сменой группы кладётся пустая строка. Отметка о пошиве и цвета
+        ячеек переезжают к своей строке по ключу, так что сортировка их не путает.
 
-        Два запроса на лист: одно чтение и одна запись тела целиком.
+        Строка может переехать и с другого листа. carry_from — листы, где искать
+        присланную строку, которой нет на этом: найденная приезжает со своими
+        Status и цветами, как при вырезании и вставке. archive=True — этот лист
+        архив («Выполненные»): строки, которые он забрал или которые в нём уже
+        лежат, с листов, перекладываемых после него, убираются, а не уезжают им
+        в хвост. Поэтому архив перекладывают первым: не записался он — с листов
+        товаров ещё ничего не убрано, и отметки владельца целы. Убирается только
+        то, что действительно лежит в архиве; строка, вписанная руками, с тем же
+        номером заказа, но своим размером остаётся на месте.
+
+        new_status — Status строки, которой не нашлось нигде (см. _row_for).
+
+        На лист: одно чтение и одна запись тела целиком. Листы из carry_from
+        читаются один раз за проход, их слепок потом достаётся их собственной
+        перекладке.
         """
-        if not rows:
-            return 0, 0
+        if not rows and not self.exists(title):
+            return 0, 0, 0  # убирать не из чего, а создавать пустой лист незачем
 
-        existing = self.index(title)  # заодно создаёт лист, если его ещё нет
+        on_sheet = self.index(title)  # заодно создаёт лист, если его ещё нет
+        # что отсюда уже переехало в архив (или лежит там же) — этому листу не принадлежит
+        gone = set() if archive else (self._moved_out[title] | (on_sheet.keys() & self._archived))
+        if not rows and not gone:
+            return 0, 0, 0  # заказов у листа нет, и убирать нечего — не перекладываем
+        existing = {key: found for key, found in on_sheet.items() if key not in gone}
 
         prepared: list[tuple[tuple[str, ...], list]] = []
         seen: set[tuple[str, ...]] = set()
         for data in rows:
-            key, row = self._row_for(data)
+            key, row = self._row_for(data, new_status)
             if key in seen:
                 continue  # один и тот же заказ дважды в одной пачке
             seen.add(key)
@@ -404,28 +730,51 @@ class GoogleSheet:
 
         matched, claimed = self._match(prepared, existing)
 
-        ordered: list[list] = []
-        added = updated = 0
+        # не нашлось здесь — ищем там, откуда строка могла переехать
+        carried: dict[int, SheetRow] = {}
+        for source in carry_from:
+            leftovers = [i for i in range(len(prepared)) if i not in matched and i not in carried]
+            if not leftovers:
+                break
+            if source == title or not self.exists(source):
+                continue
+            pool = {k: v for k, v in self.index(source).items() if k not in self._moved_out[source]}
+            found_there, taken = self._match([prepared[i] for i in leftovers], pool)
+            for j, key in found_there.items():
+                carried[leftovers[j]] = pool[key]
+            if archive:
+                self._moved_out[source] |= taken
+
+        ordered: list[tuple[list, list | None]] = []
+        added = updated = moved = 0
         for i, (_, row) in enumerate(prepared):
             found = matched.get(i)
-            if found is None:
+            source_row = existing[found] if found is not None else carried.get(i)
+            colors = None  # новой строке везти нечего — без цвета
+            if source_row is None:
                 added += 1
             else:
-                _, current = existing[found]
+                _, current, colors = source_row
                 # отметку о пошиве не выдумываем — переносим из таблицы
                 for col, header in enumerate(self.HEADERS):
                     if header in self.MANUAL_HEADERS:
                         row[col] = current[col]
-                if self._differs(current, row):
+                if found is None:
+                    moved += 1
+                elif self._differs(current, row):
                     updated += 1
-            ordered.append(row)
+            ordered.append((row, colors))
 
         # то, что было на листе, но в выгрузку не попало: отменённый заказ,
-        # строка, вписанная руками. Не наше дело её удалять — сдвигаем вниз.
-        extra = [values for key, (_, values) in existing.items() if key not in claimed]
+        # строка, вписанная руками. Не наше дело её удалять — сдвигаем вниз
+        # (вместе с её цветами). Кроме переехавшего в архив — оно уже там.
+        extra = [(values, colors) for key, (_, values, colors) in existing.items() if key not in claimed]
 
         self._write_body(title, self._layout(ordered, extra, group_header))
-        return added, updated
+        if archive:
+            # записалось — теперь эти строки живут здесь, остальным листам их не держать
+            self._archived |= {key for key, _ in prepared}
+        return added, updated, moved
 
     def add_order(self, title: str, data: dict) -> bool:
         """Один заказ на лист товара.
@@ -447,7 +796,8 @@ class GoogleSheet:
             self._index_cache.pop(title, None)
             return True
 
-        row_number, current = existing[found]
+        # строка остаётся на своём месте, поэтому её цвета трогать незачем
+        row_number, current, _ = existing[found]
         for col, header in enumerate(self.HEADERS):
             if header in self.MANUAL_HEADERS:
                 row[col] = current[col]

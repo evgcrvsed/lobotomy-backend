@@ -12,3 +12,6 @@ __pycache__/
 /static/originals/
 # ключи сервисных аккаунтов (Google) — в репозиторий не кладём
 /secrets/
+
+# песочница СДЭК — сырые ответы API
+sandbox/cdek/out/
