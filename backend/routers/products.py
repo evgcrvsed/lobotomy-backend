@@ -4,7 +4,12 @@ from fastapi import APIRouter, Depends, HTTPException, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.database import get_db
-from backend.schemas.product import ProductCreate, ProductResponse, ProductVisibilityUpdate
+from backend.schemas.product import (
+    ProductAdminResponse,
+    ProductCreate,
+    ProductResponse,
+    ProductVisibilityUpdate,
+)
 from backend.services.auth_service import get_current_admin
 from backend.services.product_service import CollectionNotFoundError, ProductInOrdersError, ProductService
 
@@ -42,7 +47,20 @@ async def get_product(product_id: int, db: DbDep):
     return product
 
 
-@router.post("/", response_model=ProductResponse, status_code=status.HTTP_201_CREATED, dependencies=admin_only)
+# Карточка для формы редактирования в админке: то же, что "/{product_id}", плюс
+# себестоимость. Отдельный адрес, а не «лишние поля, если спросил админ»: так
+# публичный ответ одинаков для всех, и себестоимость в него не протечёт.
+@router.get("/admin/{product_id}", response_model=ProductAdminResponse, dependencies=admin_only)
+async def get_product_for_admin(product_id: int, db: DbDep):
+    product = await ProductService(db).get_by_id(product_id)
+    if product is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
+    return product
+
+
+# Изменяющие эндпоинты — админские, и отвечают админским видом: себестоимость,
+# которую только что записали, приходит обратно вместе с остальными полями
+@router.post("/", response_model=ProductAdminResponse, status_code=status.HTTP_201_CREATED, dependencies=admin_only)
 async def create_product(data: ProductCreate, db: DbDep):
     try:
         return await ProductService(db).create(data)
@@ -50,7 +68,7 @@ async def create_product(data: ProductCreate, db: DbDep):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
 
 
-@router.put("/{product_id}", response_model=ProductResponse, dependencies=admin_only)
+@router.put("/{product_id}", response_model=ProductAdminResponse, dependencies=admin_only)
 async def update_product(product_id: int, data: ProductCreate, db: DbDep):
     try:
         product = await ProductService(db).update(product_id, data)
@@ -61,7 +79,7 @@ async def update_product(product_id: int, data: ProductCreate, db: DbDep):
     return product
 
 
-@router.patch("/{product_id}/visibility", response_model=ProductResponse, dependencies=admin_only)
+@router.patch("/{product_id}/visibility", response_model=ProductAdminResponse, dependencies=admin_only)
 async def set_product_visibility(product_id: int, data: ProductVisibilityUpdate, db: DbDep):
     product = await ProductService(db).set_hidden(product_id, data.is_hidden)
     if product is None:

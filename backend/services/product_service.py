@@ -96,6 +96,7 @@ class ProductService:
             color=data.color,
             weight=data.weight,
             price=data.price,
+            cost_price=data.cost_price,
             sort_order=data.sort_order if data.sort_order is not None else await self._next_sort_order(),
             is_hidden=data.is_hidden,
             size_columns=data.size_columns,
@@ -147,6 +148,7 @@ class ProductService:
         product.color = data.color
         product.weight = data.weight
         product.price = data.price
+        product.cost_price = data.cost_price
         product.is_hidden = data.is_hidden
         product.size_columns = data.size_columns
         if data.sort_order is not None:

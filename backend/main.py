@@ -220,6 +220,8 @@ async def lifespan(app: FastAPI):
         # цвет и вес товара — только для выгрузки в таблицу, витрина их не видит
         await conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS color VARCHAR(100)"))
         await conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS weight VARCHAR(100)"))
+        # себестоимость — только для админки, в публичный ответ API не попадает
+        await conn.execute(text("ALTER TABLE products ADD COLUMN IF NOT EXISTS cost_price INTEGER"))
         # комментарий к оплате, отмеченной админом вручную (перевод на карту)
         await conn.execute(text("ALTER TABLE payment_attempts ADD COLUMN IF NOT EXISTS note TEXT"))
         # ссылка на оплату — чтобы повторное «оплатить» не заводило в банке новый платёж

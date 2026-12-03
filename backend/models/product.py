@@ -29,6 +29,11 @@ class Product(Base):
     color: Mapped[str | None] = mapped_column(String(100))
     weight: Mapped[str | None] = mapped_column(String(100))
     price: Mapped[int | None] = mapped_column(nullable=False)
+    # Себестоимость одной вещи, ₽ — целые рубли, как и цена. В отличие от цвета
+    # и веса это коммерческая тайна: по ней видна наценка. Поэтому в публичный
+    # ответ API она не попадает — её отдаёт только ProductAdminResponse.
+    # Необязательная: у товаров, заведённых раньше, её нет, пока не впишут в админке.
+    cost_price: Mapped[int | None] = mapped_column()
     # Порядок в каталоге: меньше — выше. Новым товарам ставится с запасом
     # (шаг 10), чтобы товар можно было вставить между двумя, ничего не перенумеровывая.
     sort_order: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")

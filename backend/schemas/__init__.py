@@ -16,6 +16,7 @@ from backend.schemas.order import (
     PaymentNotificationResponse,
 )
 from backend.schemas.product import (
+    ProductAdminResponse,
     ProductCreate,
     ProductImageCreate,
     ProductImageResponse,
@@ -57,6 +58,7 @@ __all__ = [
     "OrderTrackingUpdate",
     "PaymentAttemptResponse",
     "PaymentNotificationResponse",
+    "ProductAdminResponse",
     "ProductCreate",
     "ProductImageCreate",
     "ProductImageResponse",

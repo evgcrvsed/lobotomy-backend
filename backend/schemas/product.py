@@ -14,6 +14,11 @@ MAX_MEASUREMENT = 50
 # значение упиралось бы в VARCHAR и возвращало 500 вместо внятного отказа
 MAX_TECH_FIELD = 100
 
+# Себестоимость — целые рубли, как и цена. Потолок взят с огромным запасом:
+# он лишь не даёт числу дорасти до предела INTEGER в базе, где вместо
+# внятного отказа был бы 500
+MAX_COST_PRICE = 10_000_000
+
 
 class ProductImageCreate(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
@@ -69,6 +74,10 @@ class ProductCreate(BaseModel):
     color: str | None = Field(default=None, max_length=MAX_TECH_FIELD)
     weight: str | None = Field(default=None, max_length=MAX_TECH_FIELD)
     price: int = Field(..., gt=0)
+    # Себестоимость одной вещи. Необязательная, видна только в админке.
+    # Форма шлёт её при каждом сохранении: PUT заменяет товар целиком, и
+    # не присланное поле обнулится — как и любое другое поле формы
+    cost_price: int | None = Field(default=None, ge=0, le=MAX_COST_PRICE)
     # Порядок в каталоге. None — поставить в конец (текущий максимум + шаг)
     sort_order: int | None = Field(default=None, ge=0, le=100_000)
     # Убран из каталога на главной. По прямой ссылке карточка работает,
@@ -105,8 +114,8 @@ class ProductResponse(BaseModel):
     material: str | None
     density: int | None
     # Служебные поля для выгрузки на отшив. Витрина их не показывает, но и прятать
-    # от неё нечего: цвет и вес вещи — не секрет, а отдельная схема с отдельным
-    # эндпоинтом ради них стоила бы дороже, чем даёт.
+    # от неё нечего: цвет и вес вещи — не секрет. А вот себестоимость — секрет,
+    # поэтому её здесь нет: она только в ProductAdminResponse.
     color: str | None
     weight: str | None
     price: int
@@ -117,3 +126,14 @@ class ProductResponse(BaseModel):
     sizes: list[ProductSizeResponse]
 
     model_config = {"from_attributes": True}
+
+
+class ProductAdminResponse(ProductResponse):
+    """Товар для админки: то же, что видит витрина, плюс себестоимость.
+
+    Отдаётся только под админским токеном. Публичные эндпоинты (каталог,
+    карточка по slug и по id) отвечают ProductResponse — себестоимости в нём
+    нет, и наценку из ответа API не вычислить.
+    """
+
+    cost_price: int | None
