@@ -97,7 +97,7 @@ STATS_TITLE = "Stats"
 STATS_KINDS = ("Не пошито", "Заказано", "Пошито", "Отправлено")
 STATS_OTHER = "Другие"
 STATS_HEADERS = [
-    "Позиция",
+    "Позиция", "Себес, ₽",
     "Не пошито, шт", "Заказано, шт", "Пошито, шт", "Отправлено, шт", "Другие, шт",
     "Надо заказать, ₽", "Заказано, ₽",
     "Надо заказать по размерам",
@@ -106,12 +106,11 @@ MONEY_FORMAT = {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}
 
 # Суммы сводки — по себестоимости вещи (Product.cost_price): сколько стоит заказать
 # отшив, а не сколько заплатили покупатели. Где себестоимость не вписана, берём то,
-# что заплатил покупатель («Заплачено»), а позицию помечаем звёздочкой.
+# что заплатил покупатель («Заплачено»). Цена штуки, по которой посчитано, стоит
+# в «Себес» рядом с названием позиции.
 # Себестоимость едет от базы до сводки в строке выгрузки под этим служебным полем
-# и в таблицу не пишется: по ней видна наценка (см. Product.cost_price).
+# и на листы товаров не пишется: по ней видна наценка (см. Product.cost_price).
 COST_FIELD = "_себестоимость_шт"
-NO_COST_MARK = " *"
-NO_COST_NOTE = "* себестоимость не указана — суммы по цене покупателю"
 
 
 class SheetsNotConfigured(Exception):
@@ -394,6 +393,20 @@ def _sizes_text(to_order: dict[tuple[str, str], int]) -> str:
     return "; ".join(f"{color or 'без цвета'}: {sizes(color)}" for color in colors)
 
 
+def _unit_price_cell(prices: set[int]):
+    """«Себес»: цена штуки, по которой посчитаны суммы позиции.
+
+    Одна цена — число. Несколько разных (под одним названием два товара с разной
+    себестоимостью, или себестоимости нет, а покупатели платили по-разному) —
+    все по возрастанию через « / ».
+    """
+    if not prices:
+        return ""
+    if len(prices) == 1:
+        return next(iter(prices))
+    return " / ".join(f"{price:,}".replace(",", " ") for price in sorted(prices))
+
+
 def build_stats(
     rows_by_title: dict[str, list[dict]],
     updated_at: datetime,
@@ -402,12 +415,12 @@ def build_stats(
 
     Штуки считаются по ячейке размера («M × 2» — две). Суммы — по себестоимости:
     себестоимость штуки (COST_FIELD строки) × штуки; где её нет — «Заплачено»
-    этой строки, и позиция получает звёздочку. Позиции без заказов в работе
-    в сводку не попадают.
+    этой строки. В «Себес» — цена штуки, по которой это посчитано: себестоимость
+    или, без неё, сколько покупатель заплатил за штуку. Позиции без заказов
+    в работе в сводку не попадают.
     """
     table: list[list] = [list(STATS_HEADERS)]
     totals = [0] * 7  # пять столбцов штук и два — рублей
-    any_without_cost = False
     for title in sorted(rows_by_title, key=str.casefold):
         rows = rows_by_title[title]
         if not rows:
@@ -415,38 +428,42 @@ def build_stats(
         pieces = dict.fromkeys((*STATS_KINDS, STATS_OTHER), 0)
         rubles = dict.fromkeys(("Не пошито", "Заказано"), 0)
         to_order: dict[tuple[str, str], int] = defaultdict(int)
-        without_cost = False
+        unit_prices: set[int] = set()
         for row in rows:
             kind = status_kind(row.get("Status"))
             count = _pieces(row.get("Размер"))
             pieces[kind] += count
+            unit_cost = row.get(COST_FIELD)
+            paid = _rubles(row.get("Заплачено"))
+            unit_prices.add(unit_cost if unit_cost is not None else (round(paid / count) if count else paid))
             if kind in rubles:
-                unit_cost = row.get(COST_FIELD)
-                if unit_cost is None:
-                    rubles[kind] += _rubles(row.get("Заплачено"))
-                    without_cost = True
-                else:
-                    rubles[kind] += unit_cost * count
+                rubles[kind] += paid if unit_cost is None else unit_cost * count
             if kind == "Не пошито":
                 color = str(row.get("Цвет") or "").strip()
                 to_order[(color, size_group(row.get("Размер")))] += count
         numbers = [*(pieces[k] for k in (*STATS_KINDS, STATS_OTHER)), rubles["Не пошито"], rubles["Заказано"]]
         totals = [t + n for t, n in zip(totals, numbers)]
-        table.append([title + (NO_COST_MARK if without_cost else ""), *numbers, _sizes_text(to_order)])
-        any_without_cost |= without_cost
+        table.append([title, _unit_price_cell(unit_prices), *numbers, _sizes_text(to_order)])
     total_line = len(table)
-    table.append(["Итого", *totals, ""])
+    table.append(["Итого", "", *totals, ""])
     table.append([])
     table.append([f"Обновлено {updated_at:%d.%m.%Y %H:%M} (МСК)"])
-    if any_without_cost:
-        table.append([NO_COST_NOTE])
 
     bold = {"textFormat": {"bold": True}}
-    money_cols = (6, 7)
+    price_col = STATS_HEADERS.index("Себес, ₽")
+    money_cols = (price_col, STATS_HEADERS.index("Надо заказать, ₽"), STATS_HEADERS.index("Заказано, ₽"))
+    # «Себес» с несколькими ценами — текст; прижимаем вправо, как и числа рядом
+    price_format = {**MONEY_FORMAT, "horizontalAlignment": "RIGHT"}
+
+    def cell_format(c: int) -> dict | None:
+        if c == price_col:
+            return price_format
+        return MONEY_FORMAT if c in money_cols else None
+
     formats: list[list[dict | None]] = [[HEADER_FORMAT] * len(STATS_HEADERS)]
     for line in table[1:total_line]:
-        formats.append([MONEY_FORMAT if c in money_cols else None for c in range(len(line))])
-    formats.append([{**bold, **(MONEY_FORMAT if c in money_cols else {})} for c in range(len(table[total_line]))])
+        formats.append([cell_format(c) for c in range(len(line))])
+    formats.append([{**bold, **(cell_format(c) or {})} for c in range(len(table[total_line]))])
     return table, formats
 
 
