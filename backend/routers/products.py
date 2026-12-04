@@ -4,20 +4,25 @@ from fastapi import APIRouter, Depends, HTTPException, status, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.database import get_db
+from backend.models import User
 from backend.schemas.product import (
     ProductAdminResponse,
     ProductCreate,
     ProductResponse,
     ProductVisibilityUpdate,
 )
-from backend.services.auth_service import get_current_admin
+from backend.services.auth_service import get_current_admin, get_optional_user
 from backend.services.product_service import CollectionNotFoundError, ProductInOrdersError, ProductService
+from backend.services.product_view_service import ProductViewService
 
 router = APIRouter(prefix="/api/products", tags=["products"])
 
 DbDep = Annotated[AsyncSession, Depends(get_db)]
 # Навешивается на изменяющие эндпоинты — пускает только админов
 admin_only = [Depends(get_current_admin)]
+# Кто пришёл, если он вошёл; гость — None. Нужен счётчику просмотров,
+# чтобы не считать самого админа
+OptionalUser = Annotated[User | None, Depends(get_optional_user)]
 
 
 @router.get("/", response_model=list[ProductResponse])
@@ -28,7 +33,7 @@ async def list_products(db: DbDep, response: Response):
 
 # важно: объявлен раньше "/{product_id}", иначе слово "slug" попытается стать числом
 @router.get("/slug/{slug}", response_model=ProductResponse)
-async def get_product_by_slug(slug: str, db: DbDep, response: Response):
+async def get_product_by_slug(slug: str, db: DbDep, response: Response, user: OptionalUser):
     product = await ProductService(db).get_by_slug(slug)
     if product is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found")
@@ -36,7 +41,24 @@ async def get_product_by_slug(slug: str, db: DbDep, response: Response):
     # открывается без запроса к серверу. 404 сюда не доходит — его не кэшируем,
     # чтобы только что добавленный товар не «застрял» ненайденным.
     response.headers["Cache-Control"] = "private, max-age=60"
-    return product
+
+    # Этот запрос — он же счётчик просмотров. Отдельной отметки со страницы нет:
+    # товар по адресу запрашивает только страница товара, поэтому «запросили» и
+    # значит «открыли карточку». Отсюда два следствия:
+    #  * минутный кэш выше работает и как защита от накрутки — повторное открытие
+    #    той же карточки до сервера не доходит и второй раз не считается;
+    #  * НЕ дёргать этот адрес ни для чего другого (подгрузка товара заранее,
+    #    проверка корзины и т. п.) — каждый такой запрос молча завысит счётчик.
+    #    Для этого есть "/{product_id}" ниже: он просмотров не считает.
+    #
+    # Ответ собираем ДО счётчика. Если прибавить не вышло, record_quietly
+    # откатывает сессию, и после этого сам product читать уже нельзя (в async
+    # это MissingGreenlet и 500) — а готовый ответ от базы больше не зависит.
+    payload = ProductResponse.model_validate(product)
+    # админ смотрит свои же карточки, проверяя правки, — это не интерес покупателей
+    if user is None or not user.is_admin:
+        await ProductViewService(db).record_quietly(product.id)
+    return payload
 
 
 @router.get("/{product_id}", response_model=ProductResponse)

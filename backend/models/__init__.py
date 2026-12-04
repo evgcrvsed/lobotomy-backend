@@ -9,6 +9,7 @@ from backend.models.payment import PaymentAttempt, PaymentNotification, holding_
 from backend.models.product import Product
 from backend.models.product_image import ProductImage
 from backend.models.product_size import ProductSize
+from backend.models.product_view import ProductView
 from backend.models.promo_code import PromoCode
 from backend.models.site_setting import SiteSetting
 from backend.models.stock_item import StockItem
@@ -49,6 +50,7 @@ __all__ = [
     "Product",
     "ProductImage",
     "ProductSize",
+    "ProductView",
     "PromoCode",
     "SiteSetting",
     "StockItem",

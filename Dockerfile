@@ -7,8 +7,11 @@ WORKDIR /app
 
 COPY backend/ ./backend/
 COPY static/ ./static/
-COPY requirements.txt .
-RUN pip install -r requirements.txt
+COPY requirements.txt constraints.txt ./
+# -c constraints.txt — ставить ровно те версии, что записаны в этом файле. Без него
+# pip берёт самое свежее на день сборки, и образ может сломаться без единой правки
+# в коде: так и было 04.12.2026 (см. шапку constraints.txt)
+RUN pip install -r requirements.txt -c constraints.txt
 
 # Т-Банк подписывает свой сертификат российским корневым УЦ (Минцифры) —
 # его нет в стандартном наборе доверенных сертификатов (certifi), поэтому

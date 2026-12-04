@@ -6,8 +6,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.database import get_db
-from backend.schemas.visit import TrafficStats
+from backend.schemas.visit import ProductViewsStats, TrafficStats
 from backend.services.auth_service import client_ip, get_current_admin
+from backend.services.product_view_service import ProductViewService
 from backend.services.stats_service import StatsError, resolve_period
 from backend.services.visit_service import VisitService, own_hosts
 
@@ -46,3 +47,17 @@ async def traffic_stats(db: DbDep, date_from: date | None = None, date_to: date 
     except StatsError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     return await VisitService(db).stats(date_from, date_to)
+
+
+@router.get("/products", response_model=ProductViewsStats, dependencies=admin_only)
+async def product_views_stats(db: DbDep, date_from: date | None = None, date_to: date | None = None):
+    """Сколько раз открывали карточку каждого товара за период — список в админке.
+
+    Здесь только чтение. Сам «+1» делает запрос карточки товара —
+    get_product_by_slug в routers/products.py.
+    """
+    try:
+        date_from, date_to = resolve_period(date_from, date_to)
+    except StatsError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+    return await ProductViewService(db).stats(date_from, date_to)
