@@ -25,4 +25,11 @@ class User(Base):
     postal_code: Mapped[str | None] = mapped_column(String(20))
     pickup_point: Mapped[str | None] = mapped_column(String(500))
 
+    # Контакты в мессенджерах: человек сам вписывает их в профиле, формат свободный
+    # (@ник, ссылка), мы их не проверяем. Не путать с vk_id выше: тот приходит от
+    # VK ID при входе и служит ключом аккаунта — редактируемым его делать нельзя,
+    # иначе вписавший чужой id получил бы в свой аккаунт вход настоящего владельца.
+    contact_tg: Mapped[str | None] = mapped_column(String(100))
+    contact_vk: Mapped[str | None] = mapped_column(String(100))
+
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())

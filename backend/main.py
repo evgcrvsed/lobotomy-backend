@@ -232,6 +232,9 @@ async def lifespan(app: FastAPI):
             ("phone", "VARCHAR(50)"),
             ("country", "VARCHAR(100)"),
             ("pickup_point", "VARCHAR(500)"),
+            # контакты в мессенджерах — необязательные, заполняются в профиле
+            ("contact_tg", "VARCHAR(100)"),
+            ("contact_vk", "VARCHAR(100)"),
         ):
             await conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} {ddl}"))
         for col, ddl in (

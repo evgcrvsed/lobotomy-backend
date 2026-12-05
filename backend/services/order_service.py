@@ -262,6 +262,21 @@ class OrderService:
         )
         return list(result.scalars())
 
+    async def buyer_contacts(self, orders: list[Order]) -> dict[int, tuple[str | None, str | None]]:
+        """Контакты покупателей (Telegram, ВКонтакте) из их профилей — для админки.
+
+        Возвращает {id пользователя: (contact_tg, contact_vk)}. Одним запросом на весь
+        список, а не по запросу на заказ. Гостевых заказов (user_id пустой) здесь нет:
+        профиля у гостя нет, и вписать контакты ему некуда.
+        """
+        user_ids = {order.user_id for order in orders if order.user_id is not None}
+        if not user_ids:
+            return {}
+        rows = await self.db.execute(
+            select(User.id, User.contact_tg, User.contact_vk).where(User.id.in_(user_ids))
+        )
+        return {user_id: (contact_tg, contact_vk) for user_id, contact_tg, contact_vk in rows}
+
     async def mark_paid_manually(self, number: str) -> Order | None:
         """Оплата пришла мимо банка (перевод на карту) — админ подтверждает её сам.
 

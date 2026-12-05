@@ -63,6 +63,19 @@ class OrderResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class OrderAdminResponse(OrderResponse):
+    """Заказ для админки: то же, что видит покупатель, плюс его контакты в мессенджерах.
+
+    Контакты лежат не в заказе, а в профиле покупателя (users.contact_tg / contact_vk),
+    поэтому у гостевого заказа их нет. Отдаётся только под админским токеном:
+    публичные ответы (свой заказ, отслеживание по номеру) — OrderResponse, контактов
+    в нём нет. Тот же приём, что у ProductAdminResponse с себестоимостью.
+    """
+
+    contact_tg: str | None = None
+    contact_vk: str | None = None
+
+
 class OrderCreated(BaseModel):
     number: str
     payment_url: str

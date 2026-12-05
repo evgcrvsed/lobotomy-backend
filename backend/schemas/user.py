@@ -13,6 +13,8 @@ class UserResponse(BaseModel):
     address: str | None
     postal_code: str | None
     pickup_point: str | None
+    contact_tg: str | None
+    contact_vk: str | None
 
     model_config = {"from_attributes": True}
 
@@ -28,6 +30,10 @@ class UserUpdate(BaseModel):
     address: str | None = Field(default=None, max_length=500)
     postal_code: str | None = Field(default=None, max_length=20)
     pickup_point: str | None = Field(default=None, max_length=500)
+    # Контакты в мессенджерах — как человек сам их написал: «@ник» или ссылка.
+    # Это НЕ vk_id из модели (ключ входа через VK ID) — того в этой схеме нет и быть не должно.
+    contact_tg: str | None = Field(default=None, max_length=100)
+    contact_vk: str | None = Field(default=None, max_length=100)
 
 
 class VkLoginRequest(BaseModel):

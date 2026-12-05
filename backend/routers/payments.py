@@ -10,6 +10,7 @@ from backend.database import get_db
 from backend.models import User
 from backend.models import Order
 from backend.schemas.order import (
+    OrderAdminResponse,
     OrderAdminUpdate,
     OrderCreate,
     OrderCreated,
@@ -59,6 +60,27 @@ async def _start_payment(db: AsyncSession, order: Order) -> dict:
         order, payment_id=order.tinkoff_payment_id, payment_url=payment.get("PaymentURL"),
     ))
     return payment
+
+
+async def _admin_views(db: AsyncSession, orders: list[Order]) -> list[OrderAdminResponse]:
+    """Заказы в том виде, в каком их показывает админка: с контактами покупателя.
+
+    Контакты лежат в профиле, а не в заказе, поэтому дочитываются отдельным запросом —
+    одним на весь список. Этим видом отвечают все админские эндпоинты, а не только
+    список: страница подменяет заказ ответом сервера, и без контактов в ответе
+    они пропадали бы с экрана после любого действия (сохранили трек — и нет их).
+    """
+    contacts = await OrderService(db).buyer_contacts(orders)
+    views = []
+    for order in orders:
+        contact_tg, contact_vk = contacts.get(order.user_id, (None, None))
+        view = OrderAdminResponse.model_validate(order)
+        views.append(view.model_copy(update={"contact_tg": contact_tg, "contact_vk": contact_vk}))
+    return views
+
+
+async def _admin_view(db: AsyncSession, order: Order) -> OrderAdminResponse:
+    return (await _admin_views(db, [order]))[0]
 
 
 @router.post("/orders", response_model=OrderCreated, status_code=status.HTTP_201_CREATED)
@@ -183,7 +205,7 @@ async def my_orders(db: DbDep, user: Annotated[User, Depends(get_current_user)])
     return await OrderService(db).list_for_user(user)
 
 
-@router.get("/orders", response_model=list[OrderResponse], dependencies=admin_only)
+@router.get("/orders", response_model=list[OrderAdminResponse], dependencies=admin_only)
 async def all_orders(db: DbDep, search: str | None = None):
     """Заказы для админской страницы.
 
@@ -192,8 +214,8 @@ async def all_orders(db: DbDep, search: str | None = None):
     """
     service = OrderService(db)
     if search is not None and search.strip():
-        return await service.search(search)
-    return await service.list_active()
+        return await _admin_views(db, await service.search(search))
+    return await _admin_views(db, await service.list_active())
 
 
 @router.get("/orders/stats", response_model=RevenueStats, dependencies=admin_only)
@@ -214,7 +236,19 @@ async def orders_stats(
     return await StatsService(db).revenue(date_from, date_to)
 
 
-@router.patch("/orders/{number}", response_model=OrderResponse, dependencies=admin_only)
+# Заказ для карточки в админке: то же, что "/orders/{number}", плюс контакты
+# покупателя из профиля. Отдельный адрес, а не «лишние поля, если спросил админ» —
+# как у товаров ("/products/admin/{id}"): публичный ответ одинаков для всех,
+# и чужие контакты в него не протекут.
+@router.get("/orders/admin/{number}", response_model=OrderAdminResponse, dependencies=admin_only)
+async def get_order_for_admin(number: str, db: DbDep):
+    order = await OrderService(db).get_by_number(number)
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
+    return await _admin_view(db, order)
+
+
+@router.patch("/orders/{number}", response_model=OrderAdminResponse, dependencies=admin_only)
 async def admin_update_order(number: str, data: OrderAdminUpdate, db: DbDep):
     """Правка заказа админом — если покупатель ошибся в адресе или размере."""
     try:
@@ -223,10 +257,10 @@ async def admin_update_order(number: str, data: OrderAdminUpdate, db: DbDep):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
-    return order
+    return await _admin_view(db, order)
 
 
-@router.post("/orders/{number}/mark-paid", response_model=OrderResponse, dependencies=admin_only)
+@router.post("/orders/{number}/mark-paid", response_model=OrderAdminResponse, dependencies=admin_only)
 async def mark_order_paid(number: str, data: OrderManualPayment, db: DbDep):
     """Отметить заказ оплаченным вручную — когда деньги пришли переводом на карту."""
     service = OrderService(db)
@@ -239,7 +273,7 @@ async def mark_order_paid(number: str, data: OrderManualPayment, db: DbDep):
 
     # без записи в журнале заказ выглядел бы оплаченным без единого уведомления банка
     await log_safely(db, PaymentLogService(db).record_manual(order, data.note))
-    return order
+    return await _admin_view(db, order)
 
 
 @router.delete("/orders/{number}", status_code=status.HTTP_204_NO_CONTENT, dependencies=admin_only)
@@ -254,12 +288,12 @@ async def delete_order(number: str, db: DbDep):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
 
 
-@router.patch("/orders/{number}/tracking", response_model=OrderResponse, dependencies=admin_only)
+@router.patch("/orders/{number}/tracking", response_model=OrderAdminResponse, dependencies=admin_only)
 async def set_tracking(number: str, data: OrderTrackingUpdate, db: DbDep):
     order = await OrderService(db).set_tracking(number, (data.tracking_number or "").strip())
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
-    return order
+    return await _admin_view(db, order)
 
 
 @router.post("/orders/{number}/tracking-email", status_code=status.HTTP_204_NO_CONTENT, dependencies=admin_only)
@@ -283,7 +317,7 @@ async def send_tracking_email(number: str, data: OrderTrackingUpdate, db: DbDep)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e))
 
 
-@router.delete("/orders/{number}/items/{item_id}", response_model=OrderResponse, dependencies=admin_only)
+@router.delete("/orders/{number}/items/{item_id}", response_model=OrderAdminResponse, dependencies=admin_only)
 async def remove_order_item(number: str, item_id: int, db: DbDep):
     """Убрать одну вещь из заказа. Сам заказ остаётся — для него своя кнопка.
 
@@ -296,7 +330,7 @@ async def remove_order_item(number: str, item_id: int, db: DbDep):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
-    return order
+    return await _admin_view(db, order)
 
 
 @router.get("/orders/{number}/payments", response_model=OrderPaymentsResponse, dependencies=admin_only)
@@ -318,7 +352,7 @@ async def order_payments(number: str, db: DbDep):
     }
 
 
-@router.post("/orders/{number}/cdek-sync", response_model=OrderResponse, dependencies=admin_only)
+@router.post("/orders/{number}/cdek-sync", response_model=OrderAdminResponse, dependencies=admin_only)
 async def sync_cdek(number: str, db: DbDep):
     """Спросить у СДЭК статус прямо сейчас, не дожидаясь фонового опроса."""
     service = OrderService(db)
@@ -338,7 +372,7 @@ async def sync_cdek(number: str, db: DbDep):
     await notify_ready(db, order)
     await db.commit()
     await db.refresh(order, attribute_names=["items"])
-    return order
+    return await _admin_view(db, order)
 
 
 @router.get("/orders/{number}", response_model=OrderResponse)
@@ -351,8 +385,9 @@ async def get_order(
     if order is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Заказ не найден")
     # Чужой привязанный заказ не отдаём; гостевой (user_id пустой) — публичный по номеру.
-    # Админа пускаем к любому: карточку заказа в админке открывает этот же эндпоинт,
-    # а после входа покупателя заказ перестаёт быть гостевым (claim_guest_orders)
+    # Админа пускаем к любому: номер заказа в списке админки ведёт на эту же страницу
+    # заказа, а после входа покупателя заказ перестаёт быть гостевым (claim_guest_orders).
+    # У карточки редактирования свой адрес — "/orders/admin/{number}", с контактами
     is_admin = user is not None and user.is_admin
     if order.user_id is not None and not is_admin and (user is None or user.id != order.user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Нет доступа к этому заказу")
