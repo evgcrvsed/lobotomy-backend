@@ -147,6 +147,12 @@ async def apply_confirmed(
             print(f"{tag} письмо о заказе {number} отправлено на {order.email}")
     except (EmailNotConfiguredError, EmailSendError) as e:
         print(f"{tag} заказ {number} оплачен, но письмо не ушло: {e}")
+    # Уведомление в чат магазина — только о первой оплате, не о повторах банка.
+    # Ошибки send_message глотает сам: ответ «OK» банку от Telegram не зависит
+    if not was_paid:
+        order = await service.get_by_number(number)
+        if order is not None and await service.notify_paid(order):
+            print(f"{tag} заказ {number}: уведомление в Telegram отправлено")
     return True
 
 

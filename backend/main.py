@@ -1,3 +1,4 @@
+import asyncio
 import json
 import mimetypes
 from collections import defaultdict
@@ -27,6 +28,7 @@ from backend.routers import (
 )
 from backend.services import slugify
 from backend.services.product_service import ProductService
+from backend.services.telegram_service import announce_startup
 
 
 # Служебная отметка в site_settings: замеры уже переехали из колонок в JSON.
@@ -254,7 +256,12 @@ async def lifespan(app: FastAPI):
 
     # Опрос статусов СДЭК живёт отдельным процессом (backend/workers/cdek.py):
     # рестарт API больше не обрывает проход, а логи опроса не мешаются с логом запросов.
+
+    # «Бот запущен» в Telegram — в фоне: с повторами это до минуты, а API
+    # должен начать отвечать сразу. Ссылка на задачу — чтобы её не собрал GC
+    startup_notice = asyncio.create_task(announce_startup())
     yield
+    startup_notice.cancel()
 
 
 setup_logging(settings.debug)

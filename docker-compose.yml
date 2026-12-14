@@ -52,6 +52,12 @@ services:
       # Google-таблица — сюда выгружаются проданные позиции. Backend в Google не
       # ходит, но проверяет настройки перед тем, как ставить задачу в очередь.
       GOOGLE_SHEETS_ID: ${GOOGLE_SHEETS_ID:-}
+      # Уведомления о новых оплаченных заказах в Telegram-чат магазина.
+      # Пустой токен — уведомления выключены. Ходят через tg-proxy: из России
+      # api.telegram.org напрямую не открывается
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:--1005637873749}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-http://tg-proxy:8080}
     volumes:
       # Загруженные через админку фото должны переживать пересборку контейнера
       - static_images:/app/static/images
@@ -118,6 +124,10 @@ services:
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       EMAIL_FROM_ORDERS: ${EMAIL_FROM_ORDERS:-orders@lobo1omy.store}
       SITE_URL: ${SITE_URL:-https://lobo1omy.store}
+      # И то же уведомление в Telegram-чат, что шлёт вебхук — см. backend
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:--1005637873749}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-http://tg-proxy:8080}
     depends_on:
       db:
         condition: service_healthy
@@ -154,6 +164,39 @@ services:
       # Схему создаёт backend; воркер дополнительно ждёт таблицу сам — wait_for_schema()
       backend:
         condition: service_started
+
+  # Прокси только для Telegram: сервер в России, api.telegram.org оттуда закрыт.
+  # xray слушает HTTP-прокси внутри docker-сети (наружу порт не открыт) и ходит
+  # по VLESS на зарубежный сервер из 3x-ui. Остальной трафик идёт мимо него.
+  # Ссылка vless:// лежит в .env как TG_PROXY_URL — не в репозитории: он публичный,
+  # а по ссылке через этот сервер мог бы ходить кто угодно.
+  #
+  # xray понимает только свой JSON, поэтому сначала tg-proxy-config (тот же образ
+  # backend, одноразовый запуск) превращает ссылку в config.json в общем томе.
+  tg-proxy-config:
+    container_name: lobotomy-tg-proxy-config
+    build: .
+    image: lobotomy-backend
+    command: ["python", "-m", "backend.scripts.xray_config", "/xray/config.json"]
+    # Отработал и вышел — перезапускать нечего
+    restart: "no"
+    environment:
+      TG_PROXY_URL: ${TG_PROXY_URL:-}
+    volumes:
+      - tg_proxy_config:/xray
+
+  tg-proxy:
+    container_name: lobotomy-tg-proxy
+    image: teddysun/xray:26.11.9
+    restart: unless-stopped
+    command: ["/usr/bin/xray", "run", "-c", "/etc/xray/config.json"]
+    volumes:
+      - tg_proxy_config:/etc/xray:ro
+    # backend и payments-worker от него не зависят нарочно: лёг прокси —
+    # не уходят уведомления, а магазин и оплата работают как работали
+    depends_on:
+      tg-proxy-config:
+        condition: service_completed_successfully
 
   frontend:
     container_name: lobotomy-frontend
@@ -200,3 +243,4 @@ volumes:
   static_originals:
   caddy_data:
   caddy_config:
+  tg_proxy_config:

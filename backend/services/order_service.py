@@ -9,6 +9,7 @@ from backend.config import settings
 from backend.models import DeliveryMethod, Order, OrderItem, Product, User, holding_attempt
 from backend.schemas.order import OrderCreate
 from backend.services.order_email import send_order_confirmation, send_ready_notice, send_tracking_notice
+from backend.services.telegram_service import format_paid_order, send_message
 
 
 class OrderError(Exception):
@@ -183,6 +184,20 @@ class OrderService:
         order.confirmation_sent_at = datetime.now(timezone.utc)
         await self.db.commit()
         return True
+
+    async def notify_paid(self, order: Order, *, manual: bool = False) -> bool:
+        """Уведомление в Telegram-чат магазина о новом оплаченном заказе.
+
+        Зовут его только на переходе в «оплачен» (а не на каждом уведомлении
+        банка), поэтому отметки в базе, как у письма, тут нет. Цена — если
+        Telegram в тот момент лежал, повторной попытки не будет: заказ всё
+        равно виден в админке, а это уведомление — подсказка, не учёт.
+        """
+        method = await self.db.execute(
+            select(DeliveryMethod).where(DeliveryMethod.code == order.delivery_method)
+        )
+        text = format_paid_order(order, method.scalar_one_or_none(), manual=manual)
+        return await send_message(text)
 
     async def send_tracking_email(self, order: Order, tracking: str) -> None:
         """Письмо покупателю с трек-номером — по кнопке в админке.

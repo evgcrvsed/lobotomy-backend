@@ -273,6 +273,7 @@ async def mark_order_paid(number: str, data: OrderManualPayment, db: DbDep):
 
     # без записи в журнале заказ выглядел бы оплаченным без единого уведомления банка
     await log_safely(db, PaymentLogService(db).record_manual(order, data.note))
+    await service.notify_paid(order, manual=True)
     return await _admin_view(db, order)
 
 

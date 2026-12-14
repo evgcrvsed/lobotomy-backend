@@ -97,6 +97,14 @@ class Settings(BaseSettings):
     # не дошёл. Запас нужен, чтобы не обгонять сам воркер.
     sheets_job_abandon_slack_minutes: int = 5
 
+    # Telegram — уведомление о каждом новом оплаченном заказе в чат магазина.
+    # Пустой токен — уведомления выключены, как СДЭК без client_id.
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = "-1005637873749"
+    # Сервер в России, api.telegram.org оттуда не открывается — ходим через
+    # tg-proxy (xray по VLESS, см. компоуз). Пусто — напрямую (локальная разработка)
+    telegram_proxy: str = ""
+
     order_ip_limit_10min: int = 10
     # по истечении срока неоплаченный заказ отменяется
     pending_order_ttl_minutes: int = 60
