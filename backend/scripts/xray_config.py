@@ -5,9 +5,16 @@
 docker-сети он слушает HTTP-прокси, а наружу ходит по VLESS на зарубежный сервер.
 Всё остальное (Т-Банк, СДЭК, Google, почта) идёт напрямую, мимо прокси.
 
+Ссылка — в .env как TG_PROXY_URL, не в коде: репозиторий публичный, а по
+ссылке через этот сервер мог бы ходить кто угодно.
+
+Ссылки нет — прокси никуда не пускает, а в логе tg-proxy-config об этом
+громкая строка. Раньше в этом случае он ходил напрямую: на сервере ссылку
+забыли вписать, и это выглядело как «прокси работает, а Telegram молчит».
+
 Ссылку не разбирает сам xray — он понимает только свой JSON. Поэтому перед
-стартом tg-proxy этот скрипт один раз превращает TG_PROXY_URL из .env в
-config.json и кладёт его в общий том (см. сервис tg-proxy-config в компоузе).
+стартом tg-proxy этот скрипт один раз превращает ссылку в config.json и
+кладёт его в общий том (см. сервис tg-proxy-config в компоузе).
 
 Запуск руками — посмотреть, что получится:
     TG_PROXY_URL='vless://...' python -m backend.scripts.xray_config -
@@ -68,10 +75,10 @@ def outbound_from_vless(url: str) -> dict:
 
 
 def build_config(url: str) -> dict:
-    # Ссылки нет (локальная разработка) — прокси просто пропускает напрямую.
-    # Так tg-proxy не падает и не тянет за собой ошибки в логах на машине,
-    # откуда Telegram и так открывается
-    outbound = outbound_from_vless(url) if url else {"tag": "direct", "protocol": "freedom"}
+    # Без ссылки — blackhole, а не «напрямую»: из России напрямую Telegram не
+    # открывается, и такой прокси выглядел бы рабочим, а сообщения бы не доходили.
+    # Контейнер при этом не падает — иначе `docker compose up` ругался бы на весь стек
+    outbound = outbound_from_vless(url) if url else {"tag": "block", "protocol": "blackhole"}
     return {
         "log": {"loglevel": "warning"},
         "inbounds": [
@@ -99,8 +106,12 @@ def main() -> None:
     path = Path(sys.argv[1])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-    via = f"через {config['outbounds'][0]['settings']['vnext'][0]['address']}" if url else "напрямую (TG_PROXY_URL пуст)"
-    print(f"[tg-proxy] конфиг записан в {path}, Telegram пойдёт {via}")
+    if not url:
+        print(f"[tg-proxy] !!! TG_PROXY_URL в .env не задан — Telegram работать НЕ будет. "
+              f"Впиши ссылку vless:// из 3x-ui и пересоздай tg-proxy-config. Конфиг-заглушка: {path}")
+        return
+    server = config["outbounds"][0]["settings"]["vnext"][0]
+    print(f"[tg-proxy] конфиг записан в {path}, Telegram пойдёт через {server['address']}:{server['port']}")
 
 
 if __name__ == "__main__":
