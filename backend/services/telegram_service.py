@@ -59,8 +59,11 @@ def format_paid_order(order: Order, method: DeliveryMethod | None, *, manual: bo
     return "\n".join(lines)
 
 
-async def send_message(text: str) -> bool:
-    """Шлёт сообщение в чат магазина. True — дошло; ошибки только в лог."""
+async def send_message(text: str, *, silent: bool = False) -> bool:
+    """Шлёт сообщение в чат магазина. True — дошло; ошибки только в лог.
+
+    silent — без звука и уведомления, как «Отправить без звука» в Telegram.
+    """
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
         return False
     url = f"{API_URL}/bot{settings.telegram_bot_token}/sendMessage"
@@ -69,6 +72,7 @@ async def send_message(text: str) -> bool:
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
+        "disable_notification": silent,
     }
     try:
         async with httpx.AsyncClient(
@@ -93,13 +97,63 @@ async def send_message(text: str) -> bool:
     return True
 
 
+# Файл до 45 МБ: у Bot API потолок 50 МБ на загрузку, запас — на обёртку multipart
+DOCUMENT_LIMIT_BYTES = 45 * 1024 * 1024
+# 45 МБ через VLESS — это минуты, а не секунды, как у текста
+DOCUMENT_TIMEOUT = httpx.Timeout(connect=TIMEOUT_SECONDS, read=600, write=600, pool=TIMEOUT_SECONDS)
+# Сколько раз ждать, если Telegram сказал «слишком часто» (429)
+FLOOD_RETRIES = 5
+
+
+async def send_document(path, *, caption: str = "", silent: bool = False) -> bool:
+    """Шлёт файл в чат магазина. True — дошло; ошибки только в лог.
+
+    На 429 (в группу — около 20 сообщений в минуту) ждём столько, сколько
+    Telegram просит в retry_after, и пробуем снова.
+    """
+    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        return False
+    url = f"{API_URL}/bot{settings.telegram_bot_token}/sendDocument"
+    data = {
+        "chat_id": settings.telegram_chat_id,
+        "caption": caption,
+        "parse_mode": "HTML",
+        # multipart-поля — строки, а Telegram понимает "true"/"false"
+        "disable_notification": "true" if silent else "false",
+    }
+    content = await asyncio.to_thread(path.read_bytes)
+
+    for _ in range(FLOOD_RETRIES):
+        try:
+            async with httpx.AsyncClient(proxy=settings.telegram_proxy or None, timeout=DOCUMENT_TIMEOUT) as client:
+                response = await client.post(url, data=data, files={"document": (path.name, content)})
+        except httpx.HTTPError as e:
+            print(f"[telegram] файл {path.name} не ушёл: {type(e).__name__}: {e}")
+            return False
+        if response.status_code == 429:
+            wait = response.json().get("parameters", {}).get("retry_after", 30)
+            print(f"[telegram] Telegram просит паузу {wait} с перед {path.name}")
+            await asyncio.sleep(wait + 1)
+            continue
+        if response.status_code != 200:
+            try:
+                reason = response.json().get("description", response.text)
+            except ValueError:
+                reason = response.text
+            print(f"[telegram] файл {path.name}: Telegram ответил {response.status_code}: {reason}")
+            return False
+        return True
+    print(f"[telegram] файл {path.name} не ушёл: Telegram так и не дал отправить (429)")
+    return False
+
+
 # На старте tg-proxy может подниматься одновременно с backend (backend от него
 # не зависит) — поэтому несколько попыток с паузой, а не одна
 STARTUP_ATTEMPTS = 6
 STARTUP_RETRY_SECONDS = 10
 
 
-async def announce_startup() -> None:
+async def announce_startup() -> bool:
     """«Бот запущен» в чат магазина — при каждом старте backend-контейнера.
 
     Заодно проверка всей цепочки: токен, чат, прокси. Если сообщение после
@@ -108,13 +162,14 @@ async def announce_startup() -> None:
     """
     if not settings.telegram_bot_token:
         print("[telegram] TELEGRAM_BOT_TOKEN не задан — уведомления в Telegram выключены")
-        return
+        return False
     now = datetime.now(MOSCOW)
     text = f"✅ <b>Бот запущен</b>\n🕒 {now:%d.%m.%Y %H:%M} МСК"
     for attempt in range(1, STARTUP_ATTEMPTS + 1):
         if await send_message(text):
             print("[telegram] сообщение о запуске отправлено")
-            return
+            return True
         if attempt < STARTUP_ATTEMPTS:
             await asyncio.sleep(STARTUP_RETRY_SECONDS)
     print(f"[telegram] сообщение о запуске так и не ушло после {STARTUP_ATTEMPTS} попыток")
+    return False

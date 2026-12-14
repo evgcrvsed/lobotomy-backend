@@ -28,6 +28,7 @@ from backend.routers import (
 )
 from backend.services import slugify
 from backend.services.product_service import ProductService
+from backend.scripts.backup import run_backup
 from backend.services.telegram_service import announce_startup
 
 
@@ -189,6 +190,16 @@ async def _backfill_payment_attempts() -> None:
         await session.commit()
 
 
+async def _startup_telegram() -> None:
+    """«Бот запущен», затем полный бэкап в тот же чат.
+
+    Бэкап только если первое сообщение дошло: иначе Telegram недоступен
+    (нет токена, лёг прокси), и собирать архивы впустую незачем.
+    """
+    if await announce_startup() and settings.telegram_backup_on_start:
+        await run_backup()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
@@ -257,9 +268,9 @@ async def lifespan(app: FastAPI):
     # Опрос статусов СДЭК живёт отдельным процессом (backend/workers/cdek.py):
     # рестарт API больше не обрывает проход, а логи опроса не мешаются с логом запросов.
 
-    # «Бот запущен» в Telegram — в фоне: с повторами это до минуты, а API
+    # «Бот запущен» и бэкап в Telegram — в фоне: бэкап — это минуты, а API
     # должен начать отвечать сразу. Ссылка на задачу — чтобы её не собрал GC
-    startup_notice = asyncio.create_task(announce_startup())
+    startup_notice = asyncio.create_task(_startup_telegram())
     yield
     startup_notice.cancel()
 

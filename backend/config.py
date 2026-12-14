@@ -104,6 +104,9 @@ class Settings(BaseSettings):
     # Сервер в России, api.telegram.org оттуда не открывается — ходим через
     # tg-proxy (xray по VLESS, см. компоуз). Пусто — напрямую (локальная разработка)
     telegram_proxy: str = ""
+    # Полный бэкап (дамп базы + все картинки из static/) в тот же чат при каждом
+    # старте backend. Сервер перезапускается каждое утро — выходит ежедневный бэкап
+    telegram_backup_on_start: bool = True
 
     order_ip_limit_10min: int = 10
     # по истечении срока неоплаченный заказ отменяется

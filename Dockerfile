@@ -5,6 +5,13 @@ ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
+# pg_dump — для бэкапа базы в Telegram при старте (backend/scripts/backup.py).
+# В Debian trixie это клиент 17-й версии: дамп с сервера 16 он снимает штатно.
+# Слой стоит до COPY кода, чтобы правки кода его не пересобирали
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY backend/ ./backend/
 COPY static/ ./static/
 COPY requirements.txt constraints.txt ./
