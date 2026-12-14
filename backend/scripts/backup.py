@@ -17,8 +17,19 @@ Telegram принимает от бота файлы до 50 МБ, поэтом�
 zip-архивами по ~45 МБ (каждый распаковывается сам по себе), а дамп базы, если
 вдруг вырастет больше, режется на части .partNN.
 
+Как восстановить с нуля (все файлы одного бэкапа — в одну папку на сервере):
+1. Склонировать backend и frontend, положить .env и secrets/ — их в бэкапе нет
+2. docker compose up -d db
+3. База: gunzip -c lobotomy-db-*.sql.gz | docker exec -i lobotomy-db psql -U postgres -d lobotomy
+   (пришла частями: cat lobotomy-db-*.part* | gunzip -c | docker exec -i …)
+   Ошибку про transaction_timeout можно не замечать — pg_dump в образе новее сервера.
+4. docker compose up -d
+5. Картинки: for f in lobotomy-static-*.zip; do unzip -o "$f" -d static_restore; done
+   затем docker cp static_restore/. lobotomy-backend:/app/static/
+
 Бэкап уходит без звука (disable_notification) — чат не пищит каждое утро.
 Со звуком только сбои: «не собрался» и «неполный» — их нельзя пропустить.
+Об успехе отдельного сообщения нет: в чат приходят сводка и сами файлы.
 
 Руками:
     docker exec lobotomy-backend python -m backend.scripts.backup            # собрать и отправить
@@ -151,25 +162,6 @@ async def build(out_dir: Path) -> dict:
     }
 
 
-def restore_help(db_split: bool) -> str:
-    db_cmd = (
-        "cat lobotomy-db-*.part* | gunzip -c | docker exec -i lobotomy-db psql -U postgres -d lobotomy"
-        if db_split
-        else "gunzip -c lobotomy-db-*.sql.gz | docker exec -i lobotomy-db psql -U postgres -d lobotomy"
-    )
-    steps = [
-        "<b>Как восстановить с нуля</b> (файлы этого бэкапа — в одну папку на сервере):",
-        "1. Склонировать backend и frontend, положить <code>.env</code> и <code>secrets/</code> — их в бэкапе нет",
-        "2. <code>docker compose up -d db</code>",
-        f"3. База: <code>{escape(db_cmd)}</code>",
-        "   (ошибку про transaction_timeout можно не замечать — это pg_dump новее сервера)",
-        "4. <code>docker compose up -d</code>",
-        '5. Картинки: <code>for f in lobotomy-static-*.zip; do unzip -o "$f" -d static_restore; done</code>',
-        "   затем <code>docker cp static_restore/. lobotomy-backend:/app/static/</code>",
-    ]
-    return "\n".join(steps)
-
-
 async def run_backup() -> bool:
     """Собирает бэкап во временной папке и шлёт в чат. True — все файлы дошли."""
     with tempfile.TemporaryDirectory(prefix="lobotomy-backup-") as tmp:
@@ -197,12 +189,11 @@ async def run_backup() -> bool:
             if not await send_document(path, caption=f"{i}/{len(files)}", silent=True):
                 failed.append(path.name)
 
-        await asyncio.sleep(PAUSE_BETWEEN_FILES_SECONDS)
         if failed:
             print(f"[backup] не ушли файлы: {', '.join(failed)}")
+            await asyncio.sleep(PAUSE_BETWEEN_FILES_SECONDS)
             await send_message("⚠️ <b>Бэкап неполный</b>, не ушли: " + escape(", ".join(failed)))
             return False
-        await send_message(f"✅ <b>Бэкап {escape(info['stamp'])} отправлен целиком</b>\n\n{restore_help(len(info['db_parts']) > 1)}", silent=True)
         print(f"[backup] бэкап {info['stamp']} отправлен: {len(files)} файлов")
         return True
 
