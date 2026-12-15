@@ -46,7 +46,9 @@ def format_paid_order(order: Order, method: DeliveryMethod | None, *, manual: bo
     if contacts:
         lines.append("📞 " + escape(", ".join(contacts)))
 
-    delivery = method.name if method is not None else order.delivery_method
+    # Поле в модели — label («СДЭК»), а не name: на name уведомление падало
+    # на каждом заказе (найдено 15.12.2026), а тест с фейковым объектом этого не ловил
+    delivery = method.label if method is not None else order.delivery_method
     where = ", ".join(p for p in (order.country, order.city) if p)
     lines.append(f"🚚 {escape(delivery)}" + (f" — {escape(where)}" if where else ""))
     point = order.pickup_point or order.address

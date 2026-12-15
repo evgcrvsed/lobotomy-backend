@@ -193,11 +193,18 @@ class OrderService:
         Telegram в тот момент лежал, повторной попытки не будет: заказ всё
         равно виден в админке, а это уведомление — подсказка, не учёт.
         """
-        method = await self.db.execute(
-            select(DeliveryMethod).where(DeliveryMethod.code == order.delivery_method)
-        )
-        text = format_paid_order(order, method.scalar_one_or_none(), manual=manual)
-        return await send_message(text)
+        # Любая ошибка тут — только строка в лог. Раньше исключение из сборки
+        # текста улетало наверх: вебхук отвечал банку 500, банк слал повтор,
+        # а повтор уже «оплачен» — и уведомление не уходило никогда
+        try:
+            method = await self.db.execute(
+                select(DeliveryMethod).where(DeliveryMethod.code == order.delivery_method)
+            )
+            text = format_paid_order(order, method.scalar_one_or_none(), manual=manual)
+            return await send_message(text)
+        except Exception as e:  # noqa: BLE001
+            print(f"[telegram] уведомление о заказе {order.number} не собралось: {type(e).__name__}: {e}")
+            return False
 
     async def send_tracking_email(self, order: Order, tracking: str) -> None:
         """Письмо покупателю с трек-номером — по кнопке в админке.
