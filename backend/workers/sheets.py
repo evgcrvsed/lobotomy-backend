@@ -25,8 +25,8 @@ from backend.database import AsyncSessionLocal, engine
 from backend.errors import setup_logging
 from backend.services.sheets_export import configuration_problem, poll_forever, reset_stale_jobs
 
-# Очередь задач и отметки о треках: пока backend их не создал, работать не с чем
-REQUIRED_TABLES = ("export_jobs", "order_sheet_tracks")
+# Очередь задач, отметки о треках и очередь писем: пока backend их не создал, работать не с чем
+REQUIRED_TABLES = ("export_jobs", "order_sheet_tracks", "order_track_notices")
 SCHEMA_WAIT_SECONDS = 180
 SCHEMA_RETRY_SECONDS = 3
 # Как часто просыпается ненастроенный воркер — просто чтобы поймать сигнал
@@ -104,6 +104,8 @@ async def main() -> None:
         if not await wait_for_schema():
             raise SystemExit(1)
         await reset_stale_jobs()
+        if not settings.resend_api_key:
+            print("[sheets] нет RESEND_API_KEY — письма о треках из таблицы копятся и не уходят")
         task = asyncio.create_task(poll_forever())
     install_shutdown(task)
     try:

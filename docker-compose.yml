@@ -151,9 +151,13 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres@db:5432/lobotomy
-      # Единственная внешняя система этого процесса. Пусто — сразу выходит
-      # с понятной строкой в логе, а кнопка в админке вернёт 503.
+      # Пусто — воркер простаивает с понятной строкой в логе,
+      # а кнопка в админке вернёт 503.
       GOOGLE_SHEETS_ID: ${GOOGLE_SHEETS_ID:-}
+      # Трек, вписанный в таблицу, — это ещё и письмо покупателю «появился трек-номер»
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM_ORDERS: ${EMAIL_FROM_ORDERS:-orders@lobo1omy.store}
+      SITE_URL: ${SITE_URL:-https://lobo1omy.store}
     volumes:
       # Ключ сервисного аккаунта: в образе его нет (см. .dockerignore),
       # подкладывается отсюда — так его меняют без пересборки

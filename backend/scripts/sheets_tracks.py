@@ -32,7 +32,7 @@ async def main() -> None:
     await engine.dispose()
 
     print(f"Заказов с треком в таблице: {len(in_sheet)}")
-    print(f"Перенесётся на сайт: {len(result.taken)}")
+    print(f"Перенесётся на сайт (покупателям уйдут письма с треком): {len(result.taken)}")
     for number, track in result.taken.items():
         print(f"  {number}: {track}")
     if result.lines():

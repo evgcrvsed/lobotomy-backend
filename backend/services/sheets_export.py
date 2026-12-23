@@ -55,6 +55,7 @@ from backend.services.sheets_service import (
 )
 from backend.services.sheets_tracks import TrackImport, import_tracks, remember_tracks
 from backend.services.stats_service import REPORT_TZ
+from backend.services.track_notices import send_due_notices
 
 # Выгружаем то, за что деньги пришли: неоплаченные и брошенные заказы отшивать
 # незачем. Тот же набор, что и у выручки в админке (stats_service.PAID_STATUSES).
@@ -767,6 +768,8 @@ async def poll_forever() -> None:
             # пока задачи есть — разбираем подряд, не досыпая между ними
             while await run_pending_job():
                 pass
+            # письма — после выгрузки, а не внутри: кнопка в админке их не ждёт
+            await send_due_notices()
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — разовый сбой базы не должен ронять цикл

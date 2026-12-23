@@ -15,6 +15,8 @@
 
 Если понять ячейку нельзя (текст вместо трека, два разных трека у одного
 заказа), заказ не трогаем, а вписанное в таблице оставляем как есть.
+
+О каждом перенесённом треке покупателю уходит письмо — см. track_notices.py.
 """
 
 import re
@@ -27,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.models import Order, OrderSheetTrack
 from backend.services.order_service import apply_tracking
+from backend.services.track_notices import NOTICE_STATUSES, queue_notices
 
 # Трек — латиница, цифры и дефис; у СДЭК 11 цифр, у Почты 14 или вид RR123456789RU.
 # Проверка нестрогая: отсеять «самовывоз», ссылку или обрывок, а не выучить форматы.
@@ -101,7 +104,7 @@ async def import_tracks(
 
     Берутся только заказы в статусах statuses — те, что выгружаются: неоплаченному
     или отменённому трек не ставим. apply=False — только посмотреть, без записи.
-    Писем отсюда не уходит. Всё одной транзакцией.
+    Письма покупателям здесь только ставятся в очередь — той же транзакцией, что и треки.
     """
     result = TrackImport()
     if not in_sheet:
@@ -115,11 +118,15 @@ async def import_tracks(
     if apply:
         # чтобы сохранение трека в админке не проскочило между чтением и записью
         query = query.with_for_update(of=Order)
+    notices: dict[int, str] = {}
     for order, last in (await db.execute(query)).all():
         decide(order.number, in_sheet[order.number], order.tracking_number, last, result)
         if apply and order.number in result.taken:
             apply_tracking(order, result.taken[order.number])
+            if order.status in NOTICE_STATUSES:
+                notices[order.id] = result.taken[order.number]
     if apply:
+        await queue_notices(db, notices)
         await db.commit()
     return result
 
