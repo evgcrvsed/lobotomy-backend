@@ -25,8 +25,8 @@ from backend.database import AsyncSessionLocal, engine
 from backend.errors import setup_logging
 from backend.services.sheets_export import configuration_problem, poll_forever, reset_stale_jobs
 
-# Очередь задач: пока backend её не создал, забирать нечего
-REQUIRED_TABLE = "export_jobs"
+# Очередь задач и отметки о треках: пока backend их не создал, работать не с чем
+REQUIRED_TABLES = ("export_jobs", "order_sheet_tracks")
 SCHEMA_WAIT_SECONDS = 180
 SCHEMA_RETRY_SECONDS = 3
 # Как часто просыпается ненастроенный воркер — просто чтобы поймать сигнал
@@ -43,12 +43,15 @@ async def wait_for_schema() -> bool:
     while waited < SCHEMA_WAIT_SECONDS:
         try:
             async with AsyncSessionLocal() as db:
-                found = await db.scalar(text(f"SELECT to_regclass('public.{REQUIRED_TABLE}')"))
-            if found is not None:
+                missing = [
+                    table for table in REQUIRED_TABLES
+                    if await db.scalar(text(f"SELECT to_regclass('public.{table}')")) is None
+                ]
+            if not missing:
                 if waited:
                     print(f"[sheets] база готова (ждали {waited} с)")
                 return True
-            reason = f"таблицы {REQUIRED_TABLE} ещё нет"
+            reason = f"нет таблиц: {', '.join(missing)}"
         except (SQLAlchemyError, OSError) as e:
             # база ещё не поднялась — это норма в первые секунды после compose up
             reason = f"база недоступна: {type(e).__name__}"

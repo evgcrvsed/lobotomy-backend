@@ -5,6 +5,7 @@ from backend.models.email_send_log import EmailSendLog
 from backend.models.export_job import ExportJob
 from backend.models.login_code import LoginCode
 from backend.models.order import Order, OrderItem
+from backend.models.order_sheet_track import OrderSheetTrack
 from backend.models.payment import PaymentAttempt, PaymentNotification, holding_attempt
 from backend.models.product import Product
 from backend.models.product_image import ProductImage
@@ -44,6 +45,7 @@ __all__ = [
     "LoginCode",
     "Order",
     "OrderItem",
+    "OrderSheetTrack",
     "PaymentAttempt",
     "PaymentNotification",
     "holding_attempt",

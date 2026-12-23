@@ -8,8 +8,9 @@
 с ним. Отметка о пошиве (Status), комментарий владельца к заказу (столбец
 «Комментарий») и цвета, которыми владелец красит заказы, переезжают к своей
 строке по ключу и никогда не затираются; строки, которых в выгрузке уже нет,
-не удаляются, а сдвигаются вниз. Отметок «выгружено» в базе нет: что уже
-в таблице, знает сама таблица.
+не удаляются, а сдвигаются вниз. Треки, которые владелец вписал в таблицу,
+синхронизация сначала забирает в заказы на сайте (sheets_tracks.py). Отметок
+«выгружено» в базе нет: что уже в таблице, знает сама таблица.
 
 С листа товара уходят только две вещи — обе вместе с отметками, комментариями
 и цветами: заказ, который покупатель получил (на лист «Выполненные», DONE_TITLE),
@@ -52,6 +53,7 @@ from backend.services.sheets_service import (
     size_group,
     size_sort_key,
 )
+from backend.services.sheets_tracks import TrackImport, import_tracks, remember_tracks
 from backend.services.stats_service import REPORT_TZ
 
 # Выгружаем то, за что деньги пришли: неоплаченные и брошенные заказы отшивать
@@ -504,21 +506,21 @@ def _take_costs(sheet: GoogleSheet, pages: dict[str, list[dict]]) -> dict[tuple[
     return costs
 
 
-def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
-    """Синхронная часть: gspread блокирует поток, поэтому её зовут в to_thread.
-
-    Возвращает (сколько листов прошли, добавлено строк, обновлено строк,
-    перенесено строк в «Выполненные», перенесено строк в «Манибэк»).
-    """
-    sheet = GoogleSheet(
+def open_sheet() -> GoogleSheet:
+    return GoogleSheet(
         settings.google_sheets_key_file,
         settings.google_sheets_id,
         timeout=settings.sheets_request_timeout_seconds,
     )
 
-    # Себестоимость — не столбец листа: снимаем её со строк до всякой сверки
-    # и записи (GoogleSheet отверг бы незнакомое поле), а сводке отдаём по ключу строки
-    costs = _take_costs(sheet, pages)
+
+def _read_sync() -> tuple[GoogleSheet, list[str]]:
+    """Первая половина похода в Google: привести столбцы к порядку и прочитать листы.
+
+    Возвращает (таблица с прочитанными листами, названия листов с нашими столбцами).
+    Синхронная, как и _push_sync: gspread блокирует поток, поэтому их зовут в to_thread.
+    """
+    sheet = open_sheet()
 
     # Столбцы задаёт код, а листы из прошлых выгрузок размечены так, как было
     # тогда. Если столбец добавили или порядок поменяли, сначала приводим к новому
@@ -540,6 +542,22 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
     ours = [*plan.in_order, *plan.fixes]  # листы с нашими столбцами
     for title in ours:
         sheet.index(title)
+    return sheet, ours
+
+
+def _push_sync(
+    sheet: GoogleSheet,
+    ours: list[str],
+    pages: dict[str, list[dict]],
+) -> tuple[int, int, int, int, int]:
+    """Вторая половина: перекладывает листы, прочитанные в _read_sync, и пишет сводку.
+
+    Возвращает (сколько листов прошли, добавлено строк, обновлено строк,
+    перенесено строк в «Выполненные», перенесено строк в «Манибэк»).
+    """
+    # Себестоимость — не столбец листа: снимаем её со строк до всякой сверки
+    # и записи (GoogleSheet отверг бы незнакомое поле), а сводке отдаём по ключу строки
+    costs = _take_costs(sheet, pages)
 
     # Возвраты: отмеченные «манибэк» строки едут в свой архив, с прочих страниц
     # выгрузки они сняты (в том числе из «Выполненных» — возврат важнее вручения).
@@ -607,20 +625,45 @@ def _push_sync(pages: dict[str, list[dict]]) -> tuple[int, int, int, int, int]:
     return len(titles), added, updated, moved, refunded
 
 
-async def export_all() -> tuple[int, int, int, int, int]:
+async def _sync_both_ways() -> tuple[tuple[int, int, int, int, int], TrackImport]:
+    """Треки из таблицы — в заказы, потом заказы — в таблицу.
+
+    Порядок важен: строки для листов собираются уже после того, как треки легли
+    в базу, — иначе перекладка записала бы на их место пустоту. Не удалось
+    забрать треки — до записи в таблицу дело не доходит вовсе.
+    """
+    sheet, ours = await asyncio.to_thread(_read_sync)
+    async with AsyncSessionLocal() as db:
+        tracks = await import_tracks(db, sheet.tracks(), EXPORTED_STATUSES)
+        pages = await collect_pages(db)
+    for line in tracks.lines():
+        print(f"[sheets] трек заказа {line}")
+    sheet.keep_tracks = set(tracks.unclear)
+
+    if not pages:
+        return (0, 0, 0, 0, 0), tracks
+
+    # Снимаем до записи: _push_sync разбирает pages по ходу дела, а отметить надо
+    # именно то, что уходит в таблицу, — на сайте трек за это время могут сменить
+    written = {
+        row["Order ID"]: row["Трек отправки"]
+        for rows in pages.values() for row in rows
+        if row["Order ID"] not in sheet.keep_tracks
+    }
+    counts = await asyncio.to_thread(_push_sync, sheet, ours, pages)
+    async with AsyncSessionLocal() as db:
+        await remember_tracks(db, written)
+    return counts, tracks
+
+
+async def export_all() -> tuple[tuple[int, int, int, int, int], TrackImport]:
     """Полная синхронизация.
 
-    Возвращает (листов, добавлено, обновлено, в «Выполненные», в «Манибэк»).
+    Возвращает ((листов, добавлено, обновлено, в «Выполненные», в «Манибэк»), что с треками).
     """
     problem = configuration_problem()
     if problem is not None:
         raise SheetsNotConfigured(problem)
-
-    async with AsyncSessionLocal() as db:
-        pages = await collect_pages(db)
-
-    if not pages:
-        return 0, 0, 0, 0, 0
 
     # Потолок на весь поход в Google. Сам поток отменить нельзя — asyncio.to_thread
     # этого не умеет, — но управление вернётся, задача закроется с ошибкой,
@@ -628,7 +671,7 @@ async def export_all() -> tuple[int, int, int, int, int]:
     # Поток при этом не бессмертен: его добьёт таймаут запроса (см. GoogleSheet).
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(_push_sync, pages),
+            _sync_both_ways(),
             timeout=settings.sheets_job_timeout_minutes * 60,
         )
     except TimeoutError:
@@ -661,7 +704,7 @@ async def run_pending_job() -> bool:
         print(f"[sheets] задача #{job.id}: начали выгрузку")
         started = time.monotonic()
         try:
-            pages, added, updated, moved, refunded = await export_all()
+            (pages, added, updated, moved, refunded), tracks = await export_all()
         except asyncio.CancelledError:
             # Остановка контейнера на середине: возвращаем задачу в очередь,
             # чтобы после перезапуска её доделали, а не потеряли
@@ -681,6 +724,9 @@ async def run_pending_job() -> bool:
                 job.message += f", в «{DONE_TITLE}» перенесено {moved}"
             if refunded:
                 job.message += f", в «{REFUND_TITLE}» перенесено {refunded}"
+            if tracks.summary():
+                job.message += f", {tracks.summary()}"
+            job.message = job.message[:MESSAGE_LIMIT]
             # время в лог: по нему видно, когда выгрузка начнёт подбираться к потолку
             print(f"[sheets] задача #{job.id}: {job.message} (за {time.monotonic() - started:.0f} с)")
 

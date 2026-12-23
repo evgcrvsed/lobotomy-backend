@@ -30,6 +30,31 @@ HOLD_LOCKS_ITEMS = (
 )
 
 
+def apply_tracking(order: Order, tracking: str | None) -> None:
+    """Ставит заказу трек-номер (или убирает) вместе со всем, что от него зависит.
+
+    Общее для админки и синхронизации с Google-таблицей (services/sheets_tracks.py):
+    где бы трек ни вписали, с заказом происходит одно и то же. Коммит — на вызывающей стороне.
+    """
+    changed = order.tracking_number != (tracking or None)
+    order.tracking_number = tracking or None
+    if order.tracking_number and order.status == "paid":
+        order.status = "shipped"
+    elif not order.tracking_number:
+        # трек убрали — статусы СДЭК больше ни о чём не говорят
+        if order.status in ("shipped", "ready", "delivered"):
+            order.status = "paid"
+        order.cdek_status_code = None
+        order.cdek_status_name = None
+        order.cdek_status_at = None
+    if changed:
+        # номер новый — пусть ближайший проход СДЭК проверит его сразу,
+        # не дожидаясь окна перепроверки
+        order.cdek_checked_at = None
+        # и письмо «можно забирать» должно прийти уже про новую посылку
+        order.ready_notice_sent_at = None
+
+
 class OrderService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -347,23 +372,7 @@ class OrderService:
         order = await self.get_by_number(number)
         if order is None:
             return None
-        changed = order.tracking_number != (tracking or None)
-        order.tracking_number = tracking or None
-        if order.tracking_number and order.status == "paid":
-            order.status = "shipped"
-        elif not order.tracking_number:
-            # трек убрали — статусы СДЭК больше ни о чём не говорят
-            if order.status in ("shipped", "ready", "delivered"):
-                order.status = "paid"
-            order.cdek_status_code = None
-            order.cdek_status_name = None
-            order.cdek_status_at = None
-        if changed:
-            # номер новый — пусть ближайший проход СДЭК проверит его сразу,
-            # не дожидаясь окна перепроверки
-            order.cdek_checked_at = None
-            # и письмо «можно забирать» должно прийти уже про новую посылку
-            order.ready_notice_sent_at = None
+        apply_tracking(order, tracking)
         await self.db.commit()
         await self.db.refresh(order, attribute_names=["items"])
         return order

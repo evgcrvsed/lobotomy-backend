@@ -11,6 +11,8 @@
 Что при этом не теряется:
   * отметка о пошиве (Status) и комментарий владельца к заказу (Комментарий) —
     они переносятся к строке по её ключу (MANUAL_HEADERS);
+  * трек, который владелец вписал в таблицу: до перекладки его забирают в базу
+    (tracks → sheets_tracks.py), а непонятный остаётся в ячейке (keep_tracks);
   * заливка ячеек строки (владелец красит отправленные заказы) — она тоже едет
     вместе со строкой, а не остаётся на прежнем месте листа (ROW_FORMAT_FIELDS);
   * строки, которых в выгрузке больше нет (отменённый заказ, ручная запись), —
@@ -385,6 +387,7 @@ class GoogleSheet:
         ("Order ID", "Товар"),                    # поменяли ещё и размер в заказе
     )
     ID_HEADER = "Order ID"
+    TRACK_HEADER = "Трек отправки"
     KEY_HEADERS = KEY_LEVELS[0]
     # Из ключа обязательны только эти: цвет и размер часто пусты,
     # и пустые они — нормальная часть ключа, а не повод отказать
@@ -426,6 +429,11 @@ class GoogleSheet:
         # Строки заказов, какими они легли на лист в этом проходе (без хвоста
         # из строк вне выгрузки), в порядке HEADERS. По ним считается сводка Stats.
         self.synced: dict[str, list[list]] = {}
+        # Треки, какими они были на листах при чтении: {лист: [(номер заказа, трек)]}
+        self._tracks: dict[str, list[tuple[str, str]]] = {}
+        # Заказы, чей трек в таблице не перезаписываем: вписано что-то непонятное,
+        # на сайт оно не попало, и стереть его — потерять работу владельца
+        self.keep_tracks: set[str] = set()
         # Листы (id), где шапка уже под защитой, — чтобы не ставить вторую (plan_columns)
         self._guarded: set[int] = set()
 
@@ -739,16 +747,22 @@ class GoogleSheet:
         meta = self.sh.fetch_sheet_metadata(params={
             "ranges": absolute_range_name(ws.title, f"A:{last_col}"),
             "includeGridData": "true",
-            "fields": f"sheets(data(rowData(values(formattedValue,{carried}))))",
+            "fields": f"sheets(data(rowData(values(formattedValue,effectiveValue(numberValue),{carried}))))",
         })
         grids = (meta.get("sheets") or [{}])[0].get("data") or [{}]
 
+        track_col = self.HEADERS.index(self.TRACK_HEADER)
         values: list[list[str]] = []
         colors: list[list[dict | None]] = []
         for row in grids[0].get("rowData", []):
             cells = (row.get("values") or [])[:width]
             cells = cells + [{}] * (width - len(cells))
             values.append([c.get("formattedValue", "") for c in cells])
+            # Трек, вписанный руками, Google хранит числом, а показать может как
+            # «1,02E+10» или с пробелами — берём само число, а не его вид
+            number = (cells[track_col].get("effectiveValue") or {}).get("numberValue")
+            if number is not None and float(number).is_integer():
+                values[-1][track_col] = str(int(number))
             colors.append([_row_format(c) for c in cells])
         while values and not any(values[-1]):
             values.pop()
@@ -773,6 +787,11 @@ class GoogleSheet:
                 self._init_page(ws)
             rows = values[HEADER_ROWS:]
             self._body_len[title] = len(rows)
+            id_col, track_col = self.HEADERS.index(self.ID_HEADER), self.HEADERS.index(self.TRACK_HEADER)
+            self._tracks[title] = [
+                (_as_text(row[id_col]), _as_text(row[track_col]))
+                for row in rows if _as_text(row[id_col]) and _as_text(row[track_col])
+            ]
             index: dict[tuple[str, ...], SheetRow] = {}
             for offset, row in enumerate(rows):
                 key = self._key(row)
@@ -781,6 +800,14 @@ class GoogleSheet:
                     index[key] = (offset + HEADER_ROWS + 1, row, colors[offset + HEADER_ROWS])
             self._index_cache[title] = index
         return self._index_cache[title]
+
+    def tracks(self) -> dict[str, list[str]]:
+        """Треки из прочитанных листов: {номер заказа: треки всех его строк}."""
+        found: dict[str, list[str]] = defaultdict(list)
+        for pairs in self._tracks.values():
+            for number, track in pairs:
+                found[number].append(track)
+        return dict(found)
 
     # ---------- строки ----------
 
@@ -1055,6 +1082,7 @@ class GoogleSheet:
                 self._moved_out[source] |= taken
 
         note_col = self.HEADERS.index(self.NOTE_HEADER)
+        id_col, track_col = self.HEADERS.index(self.ID_HEADER), self.HEADERS.index(self.TRACK_HEADER)
         ordered: list[tuple[list, list | None]] = []
         added = updated = moved = 0
         for i, (key, row) in enumerate(prepared):
@@ -1069,6 +1097,8 @@ class GoogleSheet:
                 for col, header in enumerate(self.HEADERS):
                     if header in self.MANUAL_HEADERS:
                         row[col] = current[col]
+                if _as_text(row[id_col]) in self.keep_tracks and current[track_col]:
+                    row[track_col] = current[track_col]
                 if found is None:
                     moved += 1
                 elif self._differs(current, row):
